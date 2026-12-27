@@ -6,13 +6,15 @@ and points `model.provider` at it, taking a timestamped backup first.
 
   hermes.py list
   hermes.py apply --home <dir> --model <id> --base-url <url>
-                  [--ctx N] [--max-tokens N] [--api-key K]
+                  [--ctx N] [--max-tokens N] [--api-key-stdin]
+
+The API key is read from stdin so it never shows up in process arguments.
 """
 from __future__ import annotations
 
 import argparse
 import json
-import shutil
+import os
 import sys
 import time
 from pathlib import Path
@@ -74,6 +76,19 @@ def discover(default_home: Path) -> list[dict]:
     return out
 
 
+def write_private(path: str, data: bytes) -> None:
+    """Atomically write a file only its owner can read: it holds an API key."""
+    tmp = f"{path}.{os.getpid()}.tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+
 def apply(home: Path, model: str, base_url: str,
           ctx: int | None, max_tokens: int | None, api_key: str) -> dict:
     cfg_path = home / "config.yaml"
@@ -90,7 +105,7 @@ def apply(home: Path, model: str, base_url: str,
     if cfg_path.is_file():
         backup = str(cfg_path) + f".bak.{time.strftime('%Y%m%d-%H%M%S')}"
         try:
-            shutil.copy2(cfg_path, backup)
+            write_private(backup, cfg_path.read_bytes())
         except OSError as e:
             return {"ok": False, "error": f"backup failed: {e}"}
 
@@ -134,7 +149,8 @@ def apply(home: Path, model: str, base_url: str,
     try:
         cfg_path.parent.mkdir(parents=True, exist_ok=True)
         text = yaml.safe_dump(config, sort_keys=False, allow_unicode=True)
-        cfg_path.write_text(text.rstrip() + "\n", encoding="utf-8")
+        # Write through a symlinked config rather than replacing the link.
+        write_private(os.path.realpath(cfg_path), (text.rstrip() + "\n").encode("utf-8"))
     except OSError as e:
         return {"ok": False, "error": f"write failed: {e}"}
 
@@ -145,26 +161,32 @@ def apply(home: Path, model: str, base_url: str,
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser()
+    ap = argparse.ArgumentParser(allow_abbrev=False)
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     pl = sub.add_parser("list")
     pl.add_argument("--home", default=str(Path.home() / ".hermes"))
 
-    pa = sub.add_parser("apply")
+    pa = sub.add_parser("apply", allow_abbrev=False)
     pa.add_argument("--home", required=True)
     pa.add_argument("--model", required=True)
     pa.add_argument("--base-url", required=True)
     pa.add_argument("--ctx", type=int, default=0)
     pa.add_argument("--max-tokens", type=int, default=0)
-    pa.add_argument("--api-key", default="local")
+    pa.add_argument("--api-key-stdin", action="store_true")
 
     a = ap.parse_args()
     if a.cmd == "list":
         print(json.dumps({"profiles": discover(Path(a.home))}))
     else:
+        key = "local"
+        if a.api_key_stdin:
+            key = sys.stdin.readline().strip()
+            if not key:
+                print(json.dumps({"ok": False, "error": "no API key on stdin"}))
+                return
         print(json.dumps(apply(Path(a.home), a.model, a.base_url,
-                               a.ctx or None, a.max_tokens or None, a.api_key)))
+                               a.ctx or None, a.max_tokens or None, key)))
 
 
 if __name__ == "__main__":

@@ -1,0 +1,26 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Unit tests
+        run: node --test tests/*.test.js
+      - name: Engine script tests
+        run: zsh tests/engine.test.sh
+      - name: Build and package
+        run: |
+          ./build.sh
+          ./package.sh
