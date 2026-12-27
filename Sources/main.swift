@@ -1,13 +1,19 @@
 import AppKit
 import WebKit
 import IOKit
+import CryptoKit
 
 // ── Config ───────────────────────────────────────────────────────────────────
 let kHome    = FileManager.default.homeDirectoryForCurrentUser.path
 /// Root of the AI tree. Override with OMLX_HOME if yours lives elsewhere.
 let kRoot    = ProcessInfo.processInfo.environment["OMLX_HOME"] ?? "\(kHome)/AI"
-let kBase    = ProcessInfo.processInfo.environment["OMLX_URL"] ?? "http://127.0.0.1:8000"
-let kCtl     = "\(kRoot)/omlx/bin/omlxctl"
+/// This Mac's own server. engine.sh keeps a non-default port in data/port.
+var kBase: String {
+    if let url = ProcessInfo.processInfo.environment["OMLX_URL"] { return url }
+    let saved = (try? String(contentsOfFile: "\(kRoot)/omlx/data/port", encoding: .utf8))?
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+    return "http://127.0.0.1:\(saved.flatMap { Int($0) } ?? 8000)"
+}
 let kRepo    = "ooberguts/oMLX-widget"
 let kPoll    = 1.5
 /// Stable name clients ask for; whichever model holds this alias answers.
@@ -22,21 +28,6 @@ let kNotInProfile: Set<String> = [
     "qwen4_ple_ssd_offload", "deepseek_v41_engram_ssd_offload",
     "deepseek_v41_ced_prefill_enabled", "trust_remote_code",
 ]
-
-// ── Shell helper ─────────────────────────────────────────────────────────────
-@discardableResult
-func shell(_ args: [String]) -> String {
-    let p = Process()
-    p.executableURL = URL(fileURLWithPath: "/bin/zsh")
-    p.arguments = ["-lc", args.joined(separator: " ")]
-    let pipe = Pipe()
-    p.standardOutput = pipe
-    p.standardError = pipe
-    do { try p.run() } catch { return "error: \(error.localizedDescription)" }
-    let d = pipe.fileHandleForReading.readDataToEndOfFile()
-    p.waitUntilExit()
-    return String(data: d, encoding: .utf8) ?? ""
-}
 
 // ── GPU ──────────────────────────────────────────────────────────────────────
 /// Live GPU utilisation from the IOKit accelerator's PerformanceStatistics.
@@ -69,6 +60,7 @@ func getJSON(_ path: String, timeout: TimeInterval = 3, _ done: @escaping (Any?)
     guard let url = URL(string: kBase + path) else { return done(nil) }
     var r = URLRequest(url: url)
     r.timeoutInterval = timeout
+    authorize(&r)
     URLSession.shared.dataTask(with: r) { d, _, _ in
         guard let d = d, let j = try? JSONSerialization.jsonObject(with: d) else { return done(nil) }
         done(j)
@@ -82,6 +74,7 @@ func sendJSON(_ method: String, _ path: String, body: [String: Any]? = nil,
     r.httpMethod = method
     r.timeoutInterval = timeout
     r.setValue("application/json", forHTTPHeaderField: "Content-Type")
+    authorize(&r)
     if let b = body { r.httpBody = try? JSONSerialization.data(withJSONObject: b) }
     URLSession.shared.dataTask(with: r) { d, _, _ in
         done(d.flatMap { try? JSONSerialization.jsonObject(with: $0) })
@@ -190,6 +183,7 @@ func proxyRequest(_ method: String, _ path: String, _ body: Any?,
     r.httpMethod = method
     r.timeoutInterval = 300
     r.setValue("application/json", forHTTPHeaderField: "Content-Type")
+    authorize(&r)
     if let b = body, !(b is NSNull) { r.httpBody = try? JSONSerialization.data(withJSONObject: b) }
     URLSession.shared.dataTask(with: r) { d, resp, err in
         let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
@@ -199,128 +193,144 @@ func proxyRequest(_ method: String, _ path: String, _ body: Any?,
 }
 
 // ── Updater ──────────────────────────────────────────────────────────────────
-/// Source-based self-update. The bundle records the commit it was built from;
-/// we compare that against the tip of `main` on GitHub, then download that
-/// commit's tarball, rebuild with build.sh, and hot-swap the bundle.
+/// Self-update from GitHub Releases: compare versions, download the zip, check
+/// its digest, bundle id and signature, then swap the bundle with rollback.
 enum Updater {
-    static var currentCommit: String {
-        (Bundle.main.object(forInfoDictionaryKey: "OMLXWidgetCommit") as? String) ?? "unknown"
-    }
-    static var version: String {
-        (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "?"
+    static let asset = "oMLX-Widget.zip"
+    static let bundleID = "ai.omlx.widget"
+
+    struct Release {
+        let version: String
+        let url: URL
+        let sha256: String
     }
 
-    /// Ask GitHub for the tip of main.
-    static func check(_ done: @escaping (_ latest: String?, _ subject: String?) -> Void) {
-        guard let url = URL(string: "https://api.github.com/repos/\(kRepo)/commits/main") else {
-            return done(nil, nil)
+    static var version: String {
+        (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "0"
+    }
+
+    static func isNewer(_ a: String, than b: String) -> Bool {
+        func parts(_ s: String) -> [Int] {
+            let t = s.hasPrefix("v") ? String(s.dropFirst()) : s
+            return t.split(separator: ".").map { Int($0.prefix(while: { $0.isNumber })) ?? 0 }
+        }
+        var x = parts(a), y = parts(b)
+        while x.count < y.count { x.append(0) }
+        while y.count < x.count { y.append(0) }
+        for (i, n) in x.enumerated() where n != y[i] { return n > y[i] }
+        return false
+    }
+
+    /// The latest published release, or a sentence saying why there is none.
+    static func check(_ done: @escaping (Release?, String?) -> Void) {
+        guard let url = URL(string: "https://api.github.com/repos/\(kRepo)/releases/latest") else {
+            return done(nil, "bad update address")
         }
         var r = URLRequest(url: url)
         r.timeoutInterval = 12
+        r.cachePolicy = .reloadIgnoringLocalCacheData
         r.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
-        URLSession.shared.dataTask(with: r) { d, _, _ in
-            guard let d = d,
+        URLSession.shared.dataTask(with: r) { d, resp, _ in
+            let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            if code == 404 { return done(nil, "no release has been published yet") }
+            guard code == 200, let d = d,
                   let j = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
-                  let sha = j["sha"] as? String else { return done(nil, nil) }
-            let msg = ((j["commit"] as? [String: Any])?["message"] as? String)?
-                .components(separatedBy: "\n").first
-            done(sha, msg)
+                  let tag = j["tag_name"] as? String,
+                  let assets = j["assets"] as? [[String: Any]] else {
+                return done(nil, "could not reach GitHub")
+            }
+            guard let a = assets.first(where: { ($0["name"] as? String) == asset }),
+                  let link = a["browser_download_url"] as? String,
+                  let download = URL(string: link), download.scheme == "https",
+                  let digest = a["digest"] as? String, digest.hasPrefix("sha256:") else {
+                return done(nil, "the latest release has no verifiable download")
+            }
+            done(Release(version: tag, url: download,
+                         sha256: String(digest.dropFirst(7)).lowercased()), nil)
         }.resume()
     }
 
-    /// Download `sha`, build it, and swap it in. `log` reports progress.
-    static func apply(sha: String, log: @escaping (String) -> Void,
+    /// Download, verify and stage `release`. On success the swap script is
+    /// waiting for this process to exit. Callbacks arrive off the main thread.
+    static func apply(_ release: Release, log: @escaping (String) -> Void,
                       done: @escaping (Bool, String) -> Void) {
         let fm = FileManager.default
-        let tmp = fm.temporaryDirectory.appendingPathComponent("omlx-widget-update-\(sha.prefix(7))")
-        try? fm.removeItem(at: tmp)
-        try? fm.createDirectory(at: tmp, withIntermediateDirectories: true)
+        let installed = Bundle.main.bundleURL.path
+        guard installed.hasSuffix(".app"), !installed.contains("/AppTranslocation/"),
+              fm.isWritableFile(atPath: (installed as NSString).deletingLastPathComponent) else {
+            return done(false, "Move oMLX Widget to your Applications folder, reopen it, then update.")
+        }
+        let tmp = fm.temporaryDirectory.appendingPathComponent("omlx-widget-update-\(UUID().uuidString)")
+        do { try fm.createDirectory(at: tmp, withIntermediateDirectories: true) }
+        catch { return done(false, "could not create a temporary folder") }
 
-        let tarURL = URL(string: "https://codeload.github.com/\(kRepo)/tar.gz/\(sha)")!
-        log("downloading…")
-        URLSession.shared.downloadTask(with: tarURL) { loc, resp, err in
-            guard let loc = loc,
-                  (resp as? HTTPURLResponse).map({ (200..<300).contains($0.statusCode) }) ?? false
-            else { return done(false, "download failed: \(err?.localizedDescription ?? "bad response")") }
+        func fail(_ message: String) {
+            try? fm.removeItem(at: tmp)
+            done(false, message)
+        }
 
-            let tgz = tmp.appendingPathComponent("src.tar.gz")
-            try? fm.moveItem(at: loc, to: tgz)
-
-            log("extracting…")
-            guard run("/usr/bin/tar", ["-xzf", tgz.path, "-C", tmp.path]).0 == 0 else {
-                return done(false, "extract failed")
+        log("downloading update…")
+        URLSession.shared.downloadTask(with: release.url) { loc, resp, _ in
+            guard let loc = loc, (resp as? HTTPURLResponse)?.statusCode == 200 else {
+                return fail("download failed")
             }
-            // GitHub tarballs unpack into a single <repo>-<sha> directory.
-            guard let root = (try? fm.contentsOfDirectory(atPath: tmp.path))?
-                    .first(where: { $0.hasPrefix("oMLX-widget-") }) else {
-                return done(false, "unexpected archive layout")
-            }
-            let srcDir = tmp.appendingPathComponent(root)
-            let script = srcDir.appendingPathComponent("build.sh")
-            guard fm.fileExists(atPath: script.path) else {
-                return done(false, "build.sh missing from archive")
-            }
-            _ = run("/bin/chmod", ["+x", script.path])
+            let zip = tmp.appendingPathComponent(asset)
+            do { try fm.moveItem(at: loc, to: zip) } catch { return fail("could not save the download") }
 
-            // Build into a staging bundle first so a failure cannot destroy the
-            // installed app.
-            let staged = tmp.appendingPathComponent("oMLX Widget.app")
-            log("building…")
-            var env = ProcessInfo.processInfo.environment
-            env["OMLX_WIDGET_APP"] = staged.path
-            let (code, out) = run("/bin/zsh", [script.path], env: env, cwd: srcDir.path)
-            guard code == 0, fm.fileExists(atPath: staged.path) else {
-                return done(false, "build failed: \(out.suffix(160))")
+            log("checking update…")
+            guard let data = try? Data(contentsOf: zip, options: .mappedIfSafe) else {
+                return fail("could not read the download")
+            }
+            let sum = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+            guard sum == release.sha256 else { return fail("update rejected: checksum mismatch") }
+
+            let unpacked = tmp.appendingPathComponent("unpacked")
+            guard runProcess("/usr/bin/ditto", ["-x", "-k", zip.path, unpacked.path]).0 == 0,
+                  let name = (try? fm.contentsOfDirectory(atPath: unpacked.path))?
+                      .first(where: { $0.hasSuffix(".app") }) else {
+                return fail("update rejected: unexpected archive")
+            }
+            let staged = unpacked.appendingPathComponent(name)
+            let info = NSDictionary(contentsOf: staged.appendingPathComponent("Contents/Info.plist"))
+            guard (info?["CFBundleIdentifier"] as? String) == bundleID else {
+                return fail("update rejected: not oMLX Widget")
+            }
+            guard runProcess("/usr/bin/codesign",
+                             ["--verify", "--deep", "--strict", staged.path]).0 == 0 else {
+                return fail("update rejected: bad code signature")
             }
 
-            // Swap after we exit: the running bundle cannot replace itself.
-            let installed = Bundle.main.bundleURL.path
+            // Swap after we exit: the running bundle cannot replace itself. The
+            // old bundle is moved aside so a failed swap can be rolled back.
             let swap = tmp.appendingPathComponent("swap.sh")
-            // Move the old bundle aside rather than deleting it, so a failed
-            // swap can be rolled back instead of leaving no app at all.
             let sh = """
-            #!/bin/zsh
-            while kill -0 \(ProcessInfo.processInfo.processIdentifier) 2>/dev/null; do sleep 0.3; done
-            backup="\(installed).old"
+            #!/bin/zsh -f
+            pid="$1"; installed="$2"; staged="$3"
+            while kill -0 "$pid" 2>/dev/null; do sleep 0.3; done
+            backup="$installed.old"
             rm -rf "$backup"
-            if mv "\(installed)" "$backup" 2>/dev/null; then
-              if mv "\(staged.path)" "\(installed)" 2>/dev/null; then
+            if mv "$installed" "$backup"; then
+              if mv "$staged" "$installed"; then
                 rm -rf "$backup"
               else
-                mv "$backup" "\(installed)"
+                rm -rf "$installed"
+                mv "$backup" "$installed"
               fi
-            else
-              mv "\(staged.path)" "\(installed)"
             fi
             sleep 0.4
-            open "\(installed)"
+            open "$installed"
             """
-            try? sh.write(to: swap, atomically: true, encoding: .utf8)
-            _ = run("/bin/chmod", ["+x", swap.path])
+            do { try sh.write(to: swap, atomically: true, encoding: .utf8) }
+            catch { return fail("could not prepare the update") }
 
             let p = Process()
             p.executableURL = URL(fileURLWithPath: "/bin/zsh")
-            p.arguments = [swap.path]
-            try? p.run()   // detached; it waits for us to quit
-
+            p.arguments = ["-f", swap.path, String(ProcessInfo.processInfo.processIdentifier),
+                           installed, staged.path]
+            do { try p.run() }   // detached; it waits for us to quit
+            catch { return fail("could not start the update") }
             done(true, "restarting…")
         }.resume()
-    }
-
-    @discardableResult
-    static func run(_ exe: String, _ args: [String],
-                    env: [String: String]? = nil, cwd: String? = nil) -> (Int32, String) {
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: exe)
-        p.arguments = args
-        if let e = env { p.environment = e }
-        if let c = cwd { p.currentDirectoryURL = URL(fileURLWithPath: c) }
-        let pipe = Pipe()
-        p.standardOutput = pipe; p.standardError = pipe
-        do { try p.run() } catch { return (-1, "\(error)") }
-        let d = pipe.fileHandleForReading.readDataToEndOfFile()
-        p.waitUntilExit()
-        return (p.terminationStatus, String(data: d, encoding: .utf8) ?? "")
     }
 }
 
@@ -411,20 +421,74 @@ final class StatStore {
 }
 
 // ── App ──────────────────────────────────────────────────────────────────────
+/// Why a paired host could not be used, in words for the page.
+struct RemoteProblem {
+    let state: String    // unreachable | rejected | error
+    let detail: String
+}
+
 final class Controller: NSObject, NSApplicationDelegate, WKScriptMessageHandler, WKNavigationDelegate {
     var window: NSWindow!
     var web: WKWebView!
     var timer: Timer?
     var ready = false
     let store = StatStore()
+    let finder = HostFinder()
     var lifetime: [String: [String: Any]] = [:]   // model -> alltime stats
     var loadBase: [String: Int] = [:]             // model -> completion tokens when it loaded
     var profiles: [String: Any] = [:]             // model -> {active, list:[{name,label}]}
+    var flags: [String: Any] = [:]                // model -> load-time switches
     var tickN = 0
     var flushN = 0
 
+    // engine (host role)
+    var engineBusy = false          // one engine.sh change at a time
+    var installing = false
+    var firstInstall = false        // the install screen owns the window
+    var installError: String?
+    var pairingCode: String?        // never sent to the page
+    var release: Updater.Release?
+
+    // client role
+    var remoteKey: String?
+    var remoteState: [String: Any] = ["state": "unpaired"]
+    var remoteModelRows: [[String: Any]] = []
+    var remoteBusy = false
+    var remoteRejected = false      // stop polling until the user acts
+    var remoteGeneration = 0        // drops answers from an earlier pairing
+
+    var role: String? {
+        get {
+            let r = UserDefaults.standard.string(forKey: "role")
+            return (r == "host" || r == "client") ? r : nil
+        }
+        set { UserDefaults.standard.set(newValue, forKey: "role") }
+    }
+    var remoteOrigin: String? {
+        get { UserDefaults.standard.string(forKey: "remoteOrigin") }
+        set { UserDefaults.standard.set(newValue, forKey: "remoteOrigin") }
+    }
+    var remoteName: String {
+        remoteOrigin.flatMap { URL(string: $0)?.host } ?? ""
+    }
+    var hasEngine: Bool {
+        ["\(kRoot)/omlx/oMLX.app/Contents/MacOS/omlx-cli", "\(kRoot)/omlx/.venv/bin/omlx"]
+            .contains { FileManager.default.isExecutableFile(atPath: $0) }
+    }
+    /// Which full-window screen is up: "choose", "install" or "" (none).
+    var setupScreen: String {
+        guard let r = role else { return "choose" }
+        if r == "host" && (!hasEngine || (firstInstall && (installing || installError != nil))) {
+            return "install"
+        }
+        return ""
+    }
+
     func applicationDidFinishLaunching(_ n: Notification) {
         buildMainMenu()
+        // An existing install means this Mac is already a host.
+        if role == nil && hasEngine { role = "host" }
+
         let cfg = WKWebViewConfiguration()
         let ucc = WKUserContentController()
         ucc.add(self, name: "bridge")
@@ -439,6 +503,7 @@ final class Controller: NSObject, NSApplicationDelegate, WKScriptMessageHandler,
             contentRect: NSRect(x: 0, y: 0, width: 380, height: 700),
             styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
             backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
         window.title = "oMLX"
         window.titlebarAppearsTransparent = true
         window.titleVisibility = .hidden
@@ -472,35 +537,385 @@ final class Controller: NSObject, NSApplicationDelegate, WKScriptMessageHandler,
 
     func webView(_ w: WKWebView, didFinish nav: WKNavigation!) {
         ready = true
+        sendState()
+        call("window.onVersion", ["version": Updater.version])
+        enterRole()
         tick()
-        call("window.onVersion", ["version": Updater.version,
-                                  "commit": String(Updater.currentCommit.prefix(7))])
-        DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
-            self.runScript("omlx-update", ["check"]) { j in
-                self.call("window.onOmlxUpdate", j ?? [:])
-            }
-        }
         // one quiet check a few seconds in, so startup is not blocked
         DispatchQueue.main.asyncAfter(deadline: .now() + 4) {
-            Updater.check { latest, subject in
-                guard let latest = latest else { return }
-                let cur = Updater.currentCommit
-                guard cur != "unknown", cur != latest else { return }
-                DispatchQueue.main.async {
-                    self.call("window.onUpdate", [
-                        "current": String(cur.prefix(7)), "latest": String(latest.prefix(7)),
-                        "sha": latest, "version": Updater.version,
-                        "available": true, "unknown": false, "subject": subject ?? "",
-                    ])
-                }
-            }
+            self.checkAppUpdate(quiet: true)
         }
+        timer?.invalidate()
         timer = Timer.scheduledTimer(withTimeInterval: kPoll, repeats: true) { [weak self] _ in self?.tick() }
     }
 
-    // Collect all three endpoints, then push one snapshot to the page.
+    // ── roles ──
+    func sendState() {
+        call("window.onState", [
+            "role": role ?? "",
+            "setup": setupScreen,
+            "installing": installing,
+            "installError": installError ?? "",
+            "hasEngine": hasEngine,
+            "busy": engineBusy,
+            "base": kBase,
+            "paired": remoteOrigin != nil,
+        ])
+    }
+
+    /// Start whatever the current role needs.
+    func enterRole() {
+        if role == "host" && hasEngine && !installing {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3) { self.checkEngine() }
+        }
+        if role == "client" {
+            sendRemote()
+            loadRemoteKey()
+        }
+    }
+
+    func setRole(_ r: String) {
+        guard r == "host" || r == "client" else { return }
+        guard !engineBusy else { return toast("wait for oMLX to finish first") }
+        role = r
+        installError = nil
+        firstInstall = false
+        pairingCode = nil
+        finder.stop()
+        remoteGeneration += 1
+        remoteBusy = false
+        remoteRejected = false
+        remoteModelRows = []
+        remoteState = ["state": "unpaired"]
+        sendState()
+        enterRole()
+        tickN = 0
+        tick()
+    }
+
+    // ── engine ──
+    func install(tag: String?) {
+        guard !engineBusy else { return toast("oMLX is busy, try again shortly") }
+        engineBusy = true
+        installing = true
+        firstInstall = !hasEngine || (firstInstall && installError != nil)
+        installError = nil
+        sendState()
+        var args = ["install"]
+        if let t = tag { args.append(t) }
+        runEngine(args, onLine: { line in
+            self.call("window.onInstall", line)
+        }, done: { r in
+            self.engineBusy = false
+            self.installing = false
+            if r["ok"] as? Bool == true {
+                self.installError = nil
+                self.firstInstall = false
+                self.toast("oMLX is installed and running")
+            } else {
+                let why = (r["error"] as? String) ?? "The install did not finish."
+                self.installError = why
+                if !self.firstInstall { self.toast("update failed: \(why)") }
+            }
+            self.sendState()
+            if self.hasEngine { self.checkEngine() }
+            self.tick()
+        })
+    }
+
+    func checkEngine() {
+        guard role == "host", hasEngine, !installing else { return }
+        runEngine(["check"]) { r in
+            if r["ok"] as? Bool == true {
+                self.call("window.onEngine", r)
+                return
+            }
+            // Offline: still show which version is installed.
+            let why = (r["error"] as? String) ?? "version check failed"
+            runEngine(["status"]) { s in
+                var out = s
+                out["checkError"] = why
+                self.call("window.onEngine", out)
+            }
+        }
+    }
+
+    func serverControl(_ action: String) {
+        guard role == "host" else { return }
+        guard !engineBusy else { return toast("oMLX is busy, try again shortly") }
+        engineBusy = true
+        sendState()
+        toast(action == "stop" ? "stopping server…" : "\(action)ing server…")
+        runEngine([action]) { r in
+            self.engineBusy = false
+            self.sendState()
+            if r["ok"] as? Bool == true {
+                self.toast(action == "stop" ? "server stopped" : "server \(action)ed")
+            } else {
+                self.toast((r["error"] as? String) ?? "\(action) failed")
+            }
+            self.tick()
+        }
+    }
+
+    /// `share status|on|off|newkey`. The pairing code stays on this side.
+    func share(_ op: String) {
+        guard role == "host", hasEngine else { return }
+        let changes = op != "status"
+        if changes {
+            guard !engineBusy else { return toast("oMLX is busy, try again shortly") }
+            engineBusy = true
+            sendState()
+            call("window.onShare", ["working": true])
+        }
+        runEngine(["share", op]) { r in
+            if changes {
+                self.engineBusy = false
+                self.sendState()
+            }
+            let ok = r["ok"] as? Bool == true
+            var out: [String: Any] = ["working": false, "ok": ok]
+            if ok {
+                let enabled = (r["enabled"] as? Bool) ?? false
+                self.pairingCode = enabled ? (r["pairing"] as? String) : nil
+                out["enabled"] = enabled
+                out["url"] = (r["url"] as? String) ?? ""
+                out["canPair"] = self.pairingCode != nil
+                if op == "newkey" { self.toast("client key reset — pair your other Macs again") }
+            } else {
+                out["error"] = (r["error"] as? String) ?? "could not change sharing"
+            }
+            self.call("window.onShare", out)
+        }
+    }
+
+    /// Put a secret on the clipboard, marked so clipboard managers skip it.
+    func copySecret(_ s: String) {
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setString(s, forType: .string)
+        pb.setString("", forType: NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType"))
+    }
+
+    // ── app update ──
+    func checkAppUpdate(quiet: Bool) {
+        Updater.check { found, why in
+            DispatchQueue.main.async {
+                let available = found.map { Updater.isNewer($0.version, than: Updater.version) } ?? false
+                self.release = available ? found : nil
+                if quiet && !available { return }
+                var out: [String: Any] = ["version": Updater.version, "available": available]
+                if let f = found { out["latest"] = f.version }
+                if found == nil { out["error"] = why ?? "could not check for updates" }
+                self.call("window.onUpdate", out)
+            }
+        }
+    }
+
+    func applyAppUpdate() {
+        guard !engineBusy else { return toast("wait for oMLX to finish first") }
+        guard let r = release else { return checkAppUpdate(quiet: false) }
+        engineBusy = true
+        sendState()
+        call("window.onUpdating", true)
+        Updater.apply(r, log: { m in DispatchQueue.main.async { self.toast(m) } },
+                      done: { ok, msg in
+            DispatchQueue.main.async {
+                self.engineBusy = false
+                self.toast(msg)
+                if ok {
+                    self.store.flush()
+                    // the swap script is waiting for this process to exit
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { NSApp.terminate(nil) }
+                } else {
+                    self.sendState()
+                    self.call("window.onUpdating", false)
+                }
+            }
+        })
+    }
+
+    // ── client ──
+    func sendRemote() {
+        var out = remoteState
+        out["host"] = remoteName
+        out["origin"] = remoteOrigin ?? ""
+        out["models"] = remoteModelRows
+        call("window.onRemote", out)
+    }
+
+    /// Off the main thread: the Keychain may put up a permission prompt.
+    func loadRemoteKey() {
+        guard let origin = remoteOrigin else { return }
+        if remoteKey != nil { return pollRemote() }
+        remoteState = ["state": "connecting"]
+        sendRemote()
+        DispatchQueue.global().async {
+            let key = Keychain.load()
+            DispatchQueue.main.async {
+                // a new pairing or "forget" while we waited wins
+                guard self.role == "client", self.remoteOrigin == origin, self.remoteKey == nil else { return }
+                if let k = key {
+                    self.remoteKey = k
+                    self.pollRemote()
+                } else {
+                    self.remoteState = ["state": "error",
+                                        "detail": "The saved key could not be read from the Keychain. Paste a pairing code again."]
+                    self.sendRemote()
+                }
+            }
+        }
+    }
+
+    /// Turn a reply into the state the page shows. nil means it was fine.
+    func remoteProblem(_ r: RemoteReply, host: String) -> RemoteProblem? {
+        if let f = r.failure {
+            return RemoteProblem(state: "unreachable", detail: "Can't reach \(host). Check that it is awake, on the same network and sharing is on. (\(f))")
+        }
+        if r.code == 401 || r.code == 403 {
+            return RemoteProblem(state: "rejected", detail: "\(host) rejected the key. It may have been reset: copy a new pairing code on that Mac and paste it here.")
+        }
+        if r.code == 503 { return RemoteProblem(state: "error", detail: "\(host) is still starting up.") }
+        if r.code != 200 || r.json?["models"] == nil {
+            return RemoteProblem(state: "error", detail: "Unexpected reply from \(host) (HTTP \(r.code)).")
+        }
+        return nil
+    }
+
+    func pollRemote() {
+        guard role == "client", !remoteBusy, !remoteRejected,
+              let origin = remoteOrigin, let key = remoteKey else { return }
+        remoteBusy = true
+        let generation = remoteGeneration
+        let host = remoteName
+        remoteRequest(origin, key: key, "/v1/models/status") { r in
+            guard generation == self.remoteGeneration else { return }
+            if let problem = self.remoteProblem(r, host: host) {
+                self.remoteBusy = false
+                self.remoteRejected = problem.state == "rejected"
+                if problem.state == "rejected" { self.remoteModelRows = [] }
+                self.remoteState = ["state": problem.state, "detail": problem.detail]
+                self.sendRemote()
+                return
+            }
+            self.remoteModelRows = remoteModelList(r.json ?? [:])
+            remoteRequest(origin, key: key, "/api/status") { s in
+                guard generation == self.remoteGeneration else { return }
+                self.remoteBusy = false
+                var state: [String: Any] = ["state": "ok"]
+                if s.code == 200, let j = s.json {
+                    state["version"] = (j["version"] as? String) ?? ""
+                    state["active"] = (j["active_requests"] as? Int) ?? 0
+                    state["waiting"] = (j["waiting_requests"] as? Int) ?? 0
+                }
+                self.remoteState = state
+                self.sendRemote()
+            }
+        }
+    }
+
+    /// Verify a pairing code, then remember it. A rejected key is not saved.
+    func pair(_ code: String) {
+        func result(_ ok: Bool, _ detail: String) {
+            call("window.onPaired", ["ok": ok, "detail": detail])
+        }
+        guard role == "client" else { return }
+        guard let p = Pairing.parse(code) else {
+            return result(false, "That isn't a pairing code. It starts with omlx:// — use Copy pairing code on the host.")
+        }
+        remoteGeneration += 1
+        let generation = remoteGeneration
+        remoteBusy = true
+        remoteRequest(p.origin, key: p.key, "/v1/models/status") { r in
+            guard generation == self.remoteGeneration else { return }
+            self.remoteBusy = false
+            let problem = self.remoteProblem(r, host: p.host)
+            if let bad = problem, bad.state == "rejected" {
+                return result(false, bad.detail)
+            }
+            self.remoteOrigin = p.origin
+            self.remoteKey = p.key
+            self.remoteRejected = false
+            let saved = Keychain.save(p.key)
+            let note = saved ? "" : " The key could not be saved to the Keychain, so paste it again next launch."
+            if let bad = problem {
+                self.remoteModelRows = []
+                self.remoteState = ["state": bad.state, "detail": bad.detail]
+                self.sendRemote()
+                return result(false, "Saved. " + bad.detail + note)
+            }
+            result(true, "Paired with \(p.host)." + note)
+            self.pollRemote()
+        }
+    }
+
+    func forgetRemote() {
+        remoteGeneration += 1
+        remoteBusy = false
+        remoteRejected = false
+        remoteOrigin = nil
+        remoteKey = nil
+        remoteModelRows = []
+        remoteState = ["state": "unpaired"]
+        Keychain.delete()
+        sendRemote()
+    }
+
+    func testRemote(_ model: String) {
+        guard let origin = remoteOrigin, let key = remoteKey, !model.isEmpty else {
+            return toast("pair with a host and pick a model first")
+        }
+        let body: [String: Any] = [
+            "model": model,
+            "messages": [["role": "user", "content": "Reply with: ok"]],
+            "max_tokens": 900,
+        ]
+        remoteRequest(origin, key: key, "/v1/chat/completions", body: body, timeout: 300) { r in
+            var ok = false
+            var detail = r.failure ?? "unexpected reply"
+            if r.failure == nil, let j = r.json {
+                if let e = j["error"] as? [String: Any] {
+                    detail = (e["message"] as? String) ?? "\(e)"
+                } else if let e = j["detail"] as? String {
+                    detail = e
+                } else if let ch = j["choices"] as? [[String: Any]], !ch.isEmpty {
+                    ok = true
+                    detail = "model answered"
+                }
+            }
+            self.call("window.onRemoteTest", ["ok": ok, "status": r.code, "detail": detail, "model": model])
+        }
+    }
+
+    func applyRemote(model: String, home: String) {
+        guard let origin = remoteOrigin, let key = remoteKey else { return toast("pair with a host first") }
+        guard !model.isEmpty, !home.isEmpty else { return toast("pick a model and a Hermes profile") }
+        let row = remoteModelRows.first(where: { ($0["id"] as? String) == model })
+        let ctx = (row?["ctx"] as? Int) ?? 0
+        runHermes(["apply", "--home", home, "--model", model, "--base-url", "\(origin)/v1",
+                   "--ctx", String(ctx)], key: key) { j in
+            let ok = (j["ok"] as? Bool) ?? false
+            let warning = (j["warning"] as? String) ?? ""
+            let detail = ok ? (warning.isEmpty ? "Configured. Restart Hermes to use it." : warning)
+                            : "Failed: \((j["error"] as? String) ?? "unknown")"
+            self.call("window.onRemoteApplied", ["ok": ok, "detail": detail])
+            self.listHermes()
+        }
+    }
+
+    func listHermes() {
+        runHermes(["list"]) { j in self.call("window.onHermes", j) }
+    }
+
+    // ── polling ──
+    // Collect all endpoints, then push one snapshot to the page.
     func tick() {
-        guard ready else { return }
+        guard ready, setupScreen.isEmpty else { return }
+        if role == "client" {
+            tickN += 1
+            if tickN % 4 == 0 { pollRemote() }
+            return
+        }
         let group = DispatchGroup()
         var activity: Any?, tasks: Any?, models: Any?, stats: Any?
         let gpu = gpuUtilization()
@@ -511,7 +926,7 @@ final class Controller: NSObject, NSApplicationDelegate, WKScriptMessageHandler,
         group.enter(); getJSON("/admin/api/stats")      { stats    = $0; group.leave() }
 
         group.notify(queue: .main) { [weak self] in
-            guard let self = self else { return }
+            guard let self = self, self.role == "host" else { return }
             let up = activity != nil || models != nil
             var snap: [String: Any] = ["up": up, "t": Date().timeIntervalSince1970, "alias": kAlias]
             if let g = gpu { snap["gpu"] = g }
@@ -558,6 +973,7 @@ final class Controller: NSObject, NSApplicationDelegate, WKScriptMessageHandler,
             }
             snap["per"] = per
             snap["profiles"] = self.profiles
+            snap["flags"] = self.flags
 
             self.flushN += 1
             if self.flushN % 10 == 0 { self.store.flush() }
@@ -573,7 +989,7 @@ final class Controller: NSObject, NSApplicationDelegate, WKScriptMessageHandler,
                     "cache_efficiency":  st["cache_efficiency"] ?? 0,
                 ]
             }
-            self.push(snap)
+            self.call("window.render", snap)
 
             self.tickN += 1
             if self.tickN % 4 == 1,
@@ -589,9 +1005,9 @@ final class Controller: NSObject, NSApplicationDelegate, WKScriptMessageHandler,
     func refreshLifetime(_ ids: [String]) {
         for id in ids {
             getJSON("/admin/api/stats?scope=alltime&model=\(enc(id))") { [weak self] r in
-                guard let self = self, let d = r as? [String: Any] else { return }
+                guard let d = r as? [String: Any] else { return }
                 DispatchQueue.main.async {
-                    self.lifetime[id] = [
+                    self?.lifetime[id] = [
                         "completion": (d["total_completion_tokens"] as? Int) ?? 0,
                         "prompt":     (d["total_prompt_tokens"] as? Int) ?? 0,
                         "requests":   (d["total_requests"] as? Int) ?? 0,
@@ -602,18 +1018,27 @@ final class Controller: NSObject, NSApplicationDelegate, WKScriptMessageHandler,
         }
     }
 
-    /// Each model's saved profiles and which one is applied. The applied
-    /// profile is what plain requests (and so the alias) get.
+    /// Each model's saved profiles and which one is applied, plus its load-time
+    /// switches. The applied profile is what plain requests (and so the alias) get.
     func refreshProfiles(_ done: (() -> Void)? = nil) {
         getJSON("/admin/api/models") { [weak self] r in
             guard let self = self,
                   let ms = (r as? [String: Any])?["models"] as? [[String: Any]] else { return }
             let group = DispatchGroup()
             var out: [String: Any] = [:]
+            var switches: [String: Any] = [:]
             let lock = NSLock()
             for m in ms {
                 guard let id = m["id"] as? String else { continue }
-                let active = (m["settings"] as? [String: Any])?["active_profile_name"] as? String
+                let settings = (m["settings"] as? [String: Any]) ?? [:]
+                let active = settings["active_profile_name"] as? String
+                switches[id] = [
+                    "type": (m["config_model_type"] as? String) ?? "",
+                    "trust": (settings["trust_remote_code"] as? Bool) ?? false,
+                    "ple": (settings["qwen4_ple_ssd_offload"] as? Bool) ?? false,
+                    "pleSupported": (m["qwen4_ple_ssd_offload_supported"] as? Bool) ?? true,
+                    "pleForced": (m["qwen4_ple_ssd_offload_forced"] as? Bool) ?? false,
+                ]
                 group.enter()
                 getJSON("/admin/api/models/\(self.enc(id))/profiles") { p in
                     let list = ((p as? [String: Any])?["profiles"] as? [[String: Any]] ?? []).map {
@@ -625,7 +1050,11 @@ final class Controller: NSObject, NSApplicationDelegate, WKScriptMessageHandler,
                     group.leave()
                 }
             }
-            group.notify(queue: .main) { self.profiles = out; done?() }
+            group.notify(queue: .main) {
+                self.profiles = out
+                self.flags = switches
+                done?()
+            }
         }
     }
 
@@ -664,82 +1093,22 @@ final class Controller: NSObject, NSApplicationDelegate, WKScriptMessageHandler,
         }
     }
 
-    func push(_ obj: [String: Any]) {
-        guard let d = try? JSONSerialization.data(withJSONObject: obj),
-              let s = String(data: d, encoding: .utf8) else { return }
-        let esc = s.replacingOccurrences(of: "\\", with: "\\\\")
-                   .replacingOccurrences(of: "'", with: "\\'")
-        web.evaluateJavaScript("window.render && window.render(JSON.parse('\(esc)'))", completionHandler: nil)
-    }
-
     /// Percent-encode a single path/query component.
     func enc(_ s: String) -> String {
         s.addingPercentEncoding(withAllowedCharacters: .alphanumerics.union(.init(charactersIn: "-._~"))) ?? s
     }
 
-    /// Invoke a JS function with one JSON argument.
+    /// Invoke a JS function with one JSON argument. JSON is a valid JavaScript
+    /// literal, so nothing needs quoting by hand. Main thread only.
     func call(_ fn: String, _ arg: Any) {
-        guard let d = try? JSONSerialization.data(withJSONObject: arg, options: [.fragmentsAllowed]),
+        guard web != nil,
+              let d = try? JSONSerialization.data(withJSONObject: arg, options: [.fragmentsAllowed]),
               let j = String(data: d, encoding: .utf8) else { return }
-        let esc = j.replacingOccurrences(of: "\\", with: "\\\\")
-                   .replacingOccurrences(of: "'", with: "\\'")
-        web.evaluateJavaScript("\(fn) && \(fn)(JSON.parse('\(esc)'))", completionHandler: nil)
-    }
-
-    /// Run the bundled hermes.py helper and hand back its JSON.
-    func runHelper(_ args: [String], _ done: @escaping ([String: Any]?) -> Void) {
-        guard let script = Bundle.main.url(forResource: "hermes", withExtension: "py") else {
-            toast("hermes helper missing from bundle"); return done(nil)
-        }
-        DispatchQueue.global().async {
-            // An executable Python is not necessarily one that has PyYAML.
-            let candidates = ["\(kRoot)/omlx/.venv/bin/python", "/usr/bin/python3"]
-            guard let exe = candidates.first(where: { path in
-                FileManager.default.isExecutableFile(atPath: path) &&
-                Updater.run(path, ["-c", "import yaml"] ).0 == 0
-            }) else {
-                DispatchQueue.main.async {
-                    done(["error": "No Python with PyYAML found. Install PyYAML in the oMLX virtual environment."])
-                }
-                return
-            }
-            let (code, out) = Updater.run(exe, [script.path] + args)
-            let j = out.data(using: .utf8).flatMap {
-                try? JSONSerialization.jsonObject(with: $0) as? [String: Any]
-            }
-            DispatchQueue.main.async {
-                if code != 0 {
-                    done(["error": (j?["error"] as? String) ?? "helper failed: \(out.prefix(120))"])
-                } else {
-                    done(j ?? ["error": "Hermes helper returned invalid JSON"])
-                }
-            }
-        }
-    }
-
-    /// Run a bundled zsh helper and hand back its JSON.
-    func runScript(_ name: String, _ args: [String],
-                   timeoutHint: Bool = false,
-                   _ done: @escaping ([String: Any]?) -> Void) {
-        guard let script = Bundle.main.url(forResource: name, withExtension: "sh") else {
-            toast("\(name).sh missing from bundle"); return done(nil)
-        }
-        DispatchQueue.global().async {
-            var env = ProcessInfo.processInfo.environment
-            env["AI_ROOT"] = kRoot
-            let (_, out) = Updater.run("/bin/zsh", [script.path] + args, env: env)
-            // The helpers print one JSON object on the last non-empty line.
-            let line = out.split(separator: "\n").last(where: { !$0.trimmingCharacters(in: .whitespaces).isEmpty })
-            let j = line.flatMap { String($0).data(using: .utf8) }.flatMap {
-                try? JSONSerialization.jsonObject(with: $0) as? [String: Any]
-            }
-            DispatchQueue.main.async { done(j) }
-        }
+        web.evaluateJavaScript("\(fn) && \(fn)(\(j))", completionHandler: nil)
     }
 
     func toast(_ msg: String) {
-        let esc = msg.replacingOccurrences(of: "'", with: "")
-        web.evaluateJavaScript("window.toast && window.toast('\(esc)')", completionHandler: nil)
+        call("window.toast", msg)
     }
 
     func userContentController(_ u: WKUserContentController, didReceive m: WKScriptMessage) {
@@ -747,12 +1116,63 @@ final class Controller: NSObject, NSApplicationDelegate, WKScriptMessageHandler,
         let arg = body["arg"] as? String ?? ""
 
         switch action {
+        // ── roles and setup ──
+        case "chooseRole":
+            setRole(arg)
+            if role == "host" && !hasEngine { install(tag: nil) }
+        case "setRole":
+            setRole(arg)
+        case "install":
+            install(tag: nil)
+        case "dismissInstallError":
+            firstInstall = false
+            installError = nil
+            sendState()
+            tick()
+
+        // ── engine ──
         case "start", "stop", "restart":
-            toast("\(action)ing server…")
-            DispatchQueue.global().async {
-                let out = shell([kCtl, action])
-                DispatchQueue.main.async { self.toast(out.trimmingCharacters(in: .whitespacesAndNewlines)) }
-            }
+            serverControl(action)
+        case "engineCheck":
+            checkEngine()
+        case "engineUpdate":
+            guard role == "host", !arg.isEmpty else { return }
+            install(tag: arg)
+
+        // ── sharing ──
+        case "shareStatus":
+            share("status")
+        case "share":
+            guard ["on", "off", "newkey"].contains(arg) else { return }
+            share(arg)
+        case "copyPairing":
+            guard let code = pairingCode else { return toast("turn sharing on first") }
+            copySecret(code)
+            toast("pairing code copied — paste it on your other Mac")
+        case "copyKey":
+            guard let key = localAPIKey() else { return toast("this server has no API key") }
+            copySecret(key)
+            toast("API key copied")
+
+        // ── client ──
+        case "findHosts":
+            finder.onChange = { [weak self] hosts in self?.call("window.onHosts", hosts) }
+            finder.start()
+        case "pair":
+            pair(arg)
+        case "forgetHost":
+            forgetRemote()
+        case "retryHost":
+            remoteRejected = false
+            if remoteKey == nil { loadRemoteKey() } else { pollRemote() }
+        case "remoteState":
+            sendRemote()
+        case "remoteTest":
+            testRemote(arg)
+        case "remoteApply":
+            applyRemote(model: (body["model"] as? String) ?? "", home: (body["home"] as? String) ?? "")
+
+        // ── models ──
         case "load", "unload":
             // The page sends the base model id; profile ids are not loadable.
             toast("\(action)ing \(arg)…")
@@ -843,70 +1263,50 @@ final class Controller: NSObject, NSApplicationDelegate, WKScriptMessageHandler,
         case "useProfile":
             guard let model = body["model"] as? String else { return }
             useProfile(model, (body["profile"] as? String) ?? "")
+        case "refreshModels":
+            refreshProfiles { self.tick() }
         case "resetStats":
             store.reset(arg)
             toast("reset tps extremes for \(arg)")
             tick()
+
+        // ── app update ──
         case "checkUpdate":
             toast("checking for updates…")
-            Updater.check { latest, subject in
-                DispatchQueue.main.async {
-                    guard let latest = latest else {
-                        self.call("window.onUpdate", ["error": "could not reach GitHub"]); return
-                    }
-                    let cur = Updater.currentCommit
-                    self.call("window.onUpdate", [
-                        "current": String(cur.prefix(7)),
-                        "latest": String(latest.prefix(7)),
-                        "sha": latest,
-                        "version": Updater.version,
-                        "available": cur != latest && cur != "unknown",
-                        "unknown": cur == "unknown",
-                        "subject": subject ?? "",
-                    ])
-                }
-            }
+            checkAppUpdate(quiet: false)
         case "applyUpdate":
-            toast("updating…")
-            Updater.apply(sha: arg,
-                          log: { m in DispatchQueue.main.async { self.toast(m) } },
-                          done: { ok, msg in
-                DispatchQueue.main.async {
-                    self.toast(msg)
-                    if ok {
-                        self.store.flush()
-                        // the swap script is waiting for this process to exit
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { NSApp.terminate(nil) }
-                    }
-                }
-            })
+            applyAppUpdate()
+
+        // ── Hermes on this Mac ──
         case "hermesList":
-            runHelper(["list"]) { j in self.call("window.onHermes", j ?? ["profiles": []]) }
+            listHermes()
 
         case "hermesApply":
             guard let home = body["home"] as? String, let model = body["model"] as? String
             else { return toast("pick a profile and a model") }
             let ctx = (body["ctx"] as? Int) ?? 0
-            toast("writing \(home.split(separator: "/").last ?? "profile")…")
-            runHelper(["apply", "--home", home, "--model", model,
+            toast("writing \(home.split(separator: "/").last.map { String($0) } ?? "profile")…")
+            runHermes(["apply", "--home", home, "--model", model,
                        "--base-url", "\(kBase)/v1",
-                       "--ctx", String(ctx), "--api-key", "local"]) { j in
-                let ok = (j?["ok"] as? Bool) ?? false
-                let err = (j?["error"] as? String) ?? ""
-                let warn = (j?["warning"] as? String) ?? ""
+                       "--ctx", String(ctx)], key: localAPIKey() ?? "local") { j in
+                let ok = (j["ok"] as? Bool) ?? false
+                let err = (j["error"] as? String) ?? ""
+                let warn = (j["warning"] as? String) ?? ""
                 self.toast(ok ? (warn.isEmpty ? "configured — restart Hermes" : warn)
                               : "failed: \(err)")
-                self.runHelper(["list"]) { l in self.call("window.onHermes", l ?? ["profiles": []]) }
+                self.listHermes()
             }
 
         case "hermesTest":
             // Exercise the real path a client takes and report oMLX's own words.
             let model = arg
+            guard let url = URL(string: kBase + "/v1/chat/completions") else { return }
             toast("testing \(model)…")
-            var r = URLRequest(url: URL(string: kBase + "/v1/chat/completions")!)
+            var r = URLRequest(url: url)
             r.httpMethod = "POST"
             r.timeoutInterval = 300
             r.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            authorize(&r)
             r.httpBody = try? JSONSerialization.data(withJSONObject: [
                 "model": model,
                 "messages": [["role": "user", "content": "Reply with: ok"]],
@@ -931,31 +1331,9 @@ final class Controller: NSObject, NSApplicationDelegate, WKScriptMessageHandler,
                         detail = String(data: d, encoding: .utf8)?.prefix(300).description ?? "?"
                     }
                 }
-                DispatchQueue.main.async {
-                    self.call("window.onHermesTest",
-                              ["ok": ok, "status": code, "detail": detail, "model": model])
-                }
+                let reply: [String: Any] = ["ok": ok, "status": code, "detail": detail, "model": model]
+                DispatchQueue.main.async { self.call("window.onHermesTest", reply) }
             }.resume()
-
-        case "omlxCheck":
-            runScript("omlx-update", ["check"]) { j in
-                self.call("window.onOmlxUpdate", j ?? ["error": "check failed"])
-            }
-
-        case "omlxUpdate":
-            toast("updating oMLX to \(arg) — the server will restart…")
-            runScript("omlx-update", ["apply", arg], timeoutHint: true) { j in
-                let ok = (j?["ok"] as? Bool) ?? false
-                if ok {
-                    self.toast("oMLX \((j?["installed"] as? String) ?? "") — server \((j?["server"] as? String) ?? "")")
-                } else {
-                    self.toast("update failed: \((j?["error"] as? String) ?? "unknown")")
-                }
-                self.runScript("omlx-update", ["check"]) { c in
-                    self.call("window.onOmlxUpdate", c ?? [:])
-                }
-                self.tick()
-            }
 
         case "limitsGet":
             gatherLimits { payload in
@@ -970,14 +1348,28 @@ final class Controller: NSObject, NSApplicationDelegate, WKScriptMessageHandler,
                 }
             }
         case "admin":
-            NSWorkspace.shared.open(URL(string: kBase + "/admin")!)
+            if let url = URL(string: kBase + "/admin") { NSWorkspace.shared.open(url) }
         case "pin":
-            let on = (body["arg"] as? String) == "1"
-            self.window.level = on ? .floating : .normal
+            self.window.level = arg == "1" ? .floating : .normal
         case "logs":
             NSWorkspace.shared.open(URL(fileURLWithPath: "\(kRoot)/logs"))
         default: break
         }
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard installing else { return .terminateNow }
+        let a = NSAlert()
+        a.messageText = "oMLX is still installing"
+        a.informativeText = "Quitting now interrupts it. You would have to run the install again."
+        a.addButton(withTitle: "Keep Installing")
+        a.addButton(withTitle: "Quit Anyway")
+        return a.runModal() == .alertSecondButtonReturn ? .terminateNow : .terminateCancel
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
+        window.makeKeyAndOrderFront(nil)
+        return true
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ a: NSApplication) -> Bool { true }

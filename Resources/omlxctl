@@ -1,0 +1,157 @@
+#!/bin/zsh
+# oMLX control script, installed by oMLX Widget as <AI_ROOT>/omlx/bin/omlxctl.
+# Updates overwrite this file.
+#
+#   omlxctl start|stop|restart|status|serve
+#
+# Environment: OMLX_PORT (default 8000), OMLX_LABEL, OMLX_AGENT_DIR,
+# OMLX_MEM_GB, OMLX_NO_LAUNCHD=1 (run the server without launchd).
+set -u
+
+SELF="${0:a}"
+AI_ROOT="${SELF:h:h:h}"
+DATA="$AI_ROOT/omlx/data"
+LOGS="$AI_ROOT/logs"
+APP="$AI_ROOT/omlx/oMLX.app"
+VENV="$AI_ROOT/omlx/.venv"
+PIDFILE="$DATA/server.pid"
+LABEL="${OMLX_LABEL:-ai.omlx.server}"
+PLIST="${OMLX_AGENT_DIR:-$HOME/Library/LaunchAgents}/$LABEL.plist"
+PORT="${OMLX_PORT:-$(cat "$DATA/port" 2>/dev/null)}"
+PORT="${PORT:-8000}"
+
+# oMLX renames its process, so a recorded pid is recognised by its start time.
+started_at() { LC_ALL=C ps -o lstart= -p "$1" 2>/dev/null | sed 's/ *$//'; }
+
+# Print the server's pid if the pid file names a live server of this AI_ROOT.
+server_pid() {
+  local pid since
+  { read -r pid && read -r since } <"$PIDFILE" 2>/dev/null || return 1
+  [[ "$pid" == <-> && -n "$since" && "$(started_at $pid)" == "$since" ]] || return 1
+  print -r -- "$pid"
+}
+
+# 503 means the server is up and still loading pinned models.
+is_up() {
+  local code
+  code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 2 "http://127.0.0.1:$PORT/health" 2>/dev/null)"
+  [[ "$code" == 200 || "$code" == 503 ]]
+}
+
+# False when the LaunchAgent with our label belongs to some other install.
+agent_is_ours() {
+  [[ -f "$PLIST" ]] || return 0
+  [[ "$(plutil -extract ProgramArguments.0 raw "$PLIST" 2>/dev/null)" -ef "$SELF" ]]
+}
+
+start_server() {
+  mkdir -p "$DATA" "$LOGS"
+  if [[ "${OMLX_NO_LAUNCHD:-0}" == 1 ]]; then
+    server_pid >/dev/null && return 0
+    nohup "$SELF" serve >>"$LOGS/omlx.out.log" 2>>"$LOGS/omlx.err.log" </dev/null &!
+    return 0
+  fi
+  [[ -f "$PLIST" ]] || { print -u2 "no LaunchAgent at $PLIST"; return 1; }
+  agent_is_ours || { print -u2 "$LABEL belongs to another install"; return 1; }
+  local i
+  for i in {1..10}; do
+    launchctl bootstrap "gui/$UID" "$PLIST" 2>/dev/null && return 0
+    # Already loaded: make sure it is running.
+    launchctl kickstart "gui/$UID/$LABEL" 2>/dev/null && return 0
+    sleep 0.5   # a bootout may still be in progress
+  done
+  print -u2 "launchd would not start $LABEL"
+  return 1
+}
+
+stop_server() {
+  local pid i
+  pid="$(server_pid)"
+  if [[ "${OMLX_NO_LAUNCHD:-0}" != 1 ]] && agent_is_ours; then
+    # A server started by an older omlxctl has no pid file: ask launchd.
+    [[ -n "$pid" ]] || pid="$(launchctl print "gui/$UID/$LABEL" 2>/dev/null | awk '$1=="pid"{print $3; exit}')"
+    launchctl bootout "gui/$UID/$LABEL" 2>/dev/null \
+      || launchctl kill TERM "gui/$UID/$LABEL" 2>/dev/null
+  fi
+  if [[ -n "$pid" ]]; then
+    kill "$pid" 2>/dev/null
+    for i in {1..150}; do
+      kill -0 "$pid" 2>/dev/null || break
+      sleep 0.2
+    done
+    kill -0 "$pid" 2>/dev/null && kill -9 "$pid" 2>/dev/null
+  fi
+  rm -f "$PIDFILE"
+  return 0
+}
+
+serve() {
+  mkdir -p "$DATA" "$LOGS" "$AI_ROOT/models" "$AI_ROOT/cache/kv"
+
+  local -a engine
+  if [[ -x "$APP/Contents/MacOS/omlx-cli" ]]; then
+    engine=("$APP/Contents/MacOS/omlx-cli")
+  elif [[ -x "$VENV/bin/omlx" ]]; then
+    engine=("$VENV/bin/omlx")
+  else
+    print -u2 "no oMLX engine under $AI_ROOT/omlx"
+    exit 1
+  fi
+
+  local ram guard
+  ram=$(( $(sysctl -n hw.memsize) / 1073741824 ))
+  # Leave headroom for the OS; the guard is a ceiling, not a reservation.
+  guard=$(( ram > 32 ? ram - 15 : ram / 2 ))
+
+  local host settings="$DATA/settings.json"
+  host="$(cat "$DATA/host" 2>/dev/null)"
+  [[ "$host" == "0.0.0.0" ]] || host=127.0.0.1
+  # Never listen on the network unless every request needs a key.
+  if [[ "$host" == "0.0.0.0" ]]; then
+    local key skip open
+    key="$(plutil -extract auth.api_key raw -expect string "$settings" 2>/dev/null)" || key=""
+    skip="$(plutil -extract auth.skip_api_key_verification raw "$settings" 2>/dev/null)" || skip=false
+    open="$(plutil -extract auth.allow_unauthenticated_inference raw "$settings" 2>/dev/null)" || open=false
+    if [[ -z "$key" || "$skip" != false || "$open" != false ]]; then
+      print -u2 "API key checking is not fully on: serving this Mac only"
+      host=127.0.0.1
+    fi
+  fi
+
+  local server=$$
+  print -r -- "$server"$'\n'"$(started_at $server)" >"$PIDFILE"
+
+  if [[ "$host" == "0.0.0.0" ]]; then
+    local name
+    name="oMLX on $(scutil --get ComputerName 2>/dev/null || hostname -s)"
+    # Keep the Mac awake for as long as the server lives.
+    /usr/bin/caffeinate -i -s -w $server >/dev/null 2>&1 &
+    # dns-sd has no "until pid exits" option, so a small watcher ends it.
+    (
+      /usr/bin/dns-sd -R "$name" _omlx._tcp local "$PORT" &
+      advert=$!
+      trap 'kill $advert 2>/dev/null; exit 0' TERM INT HUP
+      while kill -0 $server 2>/dev/null && kill -0 $advert 2>/dev/null; do sleep 1; done
+      kill $advert 2>/dev/null
+    ) >/dev/null 2>&1 &
+  fi
+
+  exec "${engine[@]}" serve \
+    --base-path "$DATA" \
+    --model-dir "$AI_ROOT/models" \
+    --paged-ssd-cache-dir "$AI_ROOT/cache/kv" \
+    --paged-ssd-cache-max-size 200GB \
+    --hot-cache-max-size 8GB --hot-cache-write-through \
+    --memory-guard-gb "${OMLX_MEM_GB:-$guard}" \
+    --max-concurrent-requests 1 \
+    --host "$host" --port "$PORT" --log-level info
+}
+
+case "${1:-}" in
+  start)   start_server && echo "starting oMLX on port $PORT" ;;
+  stop)    stop_server; echo "stopped oMLX" ;;
+  restart) stop_server; start_server && echo "restarting oMLX on port $PORT" ;;
+  status)  is_up && echo running || echo stopped ;;
+  serve)   serve ;;
+  *) echo "usage: omlxctl {start|stop|restart|status|serve}" >&2; exit 2 ;;
+esac

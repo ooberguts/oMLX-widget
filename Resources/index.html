@@ -134,16 +134,16 @@
 
   /* models tab */
   .field{display:flex;gap:5px}
-  input[type=text]{
+  input:is([type=text],[type=password]){
     flex:1;min-width:0;font:inherit;font-size:11px;color:var(--tx);
     background:#0c0e14;border:1px solid var(--line);border-radius:7px;padding:5px 8px;
     outline:none;user-select:text;-webkit-user-select:text}
-  input[type=text]:focus{border-color:#3d465c}
+  input:is([type=text],[type=password]):focus{border-color:#3d465c}
   select{flex:1;min-width:0;font:inherit;font-size:11px;color:var(--tx);background:#0c0e14;
     border:1px solid var(--line);border-radius:7px;padding:4px 6px;outline:none}
   select:focus{border-color:#3d465c}
   select:disabled{color:var(--faint)}
-  input[type=text]::placeholder{color:var(--faint)}
+  input:is([type=text],[type=password])::placeholder{color:var(--faint)}
   button.danger{background:rgba(255,95,109,.12);border-color:rgba(255,95,109,.3);color:var(--crit)}
   button.danger:hover{background:rgba(255,95,109,.2)}
   .res{max-height:184px;overflow-y:auto;display:flex;flex-direction:column;gap:5px}
@@ -206,6 +206,30 @@
          transform:translateY(6px);transition:.22s;pointer-events:none;backdrop-filter:blur(12px);
          white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
   #toast.show{opacity:1;transform:none}
+
+  /* roles and first run */
+  body.client .hostonly, body.host .clientonly, body.setup .main,
+  body:not(.setup) #setup { display:none !important }
+  body:not(.host):not(.client) .hostonly, body:not(.host):not(.client) .clientonly { display:none !important }
+  .col{display:flex;flex-direction:column;gap:9px}
+  #localModels{display:flex;flex-direction:column;gap:6px}
+  #setup{display:flex;flex-direction:column;gap:9px}
+  .sethd{font-size:15px;font-weight:660;padding:10px 2px 2px}
+  button.choice{display:block;width:100%;text-align:left;white-space:normal;padding:13px 14px;border-radius:var(--r)}
+  button.choice b{display:block;font-size:13px;margin-bottom:4px}
+  button.choice span{display:block;font-weight:400;color:var(--dim);line-height:1.45}
+  .setstep{font-size:13px;font-weight:650;margin:8px 0 7px}
+  .errtext{font-size:11.5px;color:var(--crit);line-height:1.45;margin:8px 0;
+           overflow-wrap:anywhere;user-select:text;-webkit-user-select:text}
+  .msg{overflow-wrap:anywhere}
+  .hint.bad{color:var(--crit)}
+  .switches{display:flex;flex-wrap:wrap;gap:6px 14px;margin-top:7px;padding-top:7px;border-top:1px solid #ffffff0a}
+  .switches .tog{font-size:10px;color:var(--dim)}
+  .switches .tog.off{opacity:.5;cursor:default}
+  .row.tall{flex-direction:column;align-items:stretch;gap:0}
+  .rowtop{display:flex;align-items:center;gap:8px}
+  .warnbox{font-size:10.5px;color:var(--warn);line-height:1.45;margin-top:6px}
+  button:disabled{opacity:.5;cursor:default}
 </style>
 </head>
 <body>
@@ -219,17 +243,63 @@
       <div class="state" id="state">connecting…</div>
     </div>
     <div class="sp"></div>
-    <button id="pwr" class="go">Start</button>
+    <button id="pwr" class="go hostonly main">Start</button>
   </header>
 
-  <div class="tabs">
-    <div class="tab sel" id="tMon">Monitor</div>
-    <div class="tab" id="tMod">Models</div>
-    <div class="tab" id="tLim">Limits</div>
-    <div class="tab" id="tConn">Connect</div>
+  <div id="setup">
+    <div id="sChoose" class="col" style="display:none">
+      <div class="sethd">How will you use this Mac?</div>
+      <button class="choice" id="cHost"><b>Run models on this Mac</b>
+        <span>Downloads the official oMLX engine and starts it. Needs Apple Silicon and macOS 15 or later.</span></button>
+      <button class="choice" id="cClient"><b>Use another Mac&rsquo;s models</b>
+        <span>Nothing to download. Pair with a Mac on your network that is sharing oMLX.</span></button>
+      <div class="hint">You can change this later on the Network tab.</div>
+    </div>
+    <div id="sInstall" class="col" style="display:none">
+      <div class="card">
+        <div class="lbl">Setting up oMLX</div>
+        <div class="setstep" id="iStep"></div>
+        <div id="iRun">
+          <div class="bar"><div class="fill" id="iFill"></div></div>
+          <div class="hint">This is a large download and can take several minutes. Keep the app open.</div>
+        </div>
+        <div id="iFail" style="display:none">
+          <div class="errtext" id="iErr"></div>
+          <div class="field"><button class="mini go" id="iRetry" style="flex:1">Retry</button>
+            <button class="mini" id="iSkip">Continue anyway</button></div>
+        </div>
+      </div>
+      <button class="mini" id="iClient">Use another Mac&rsquo;s models instead</button>
+    </div>
   </div>
 
-  <div id="paneMon" style="display:flex;flex-direction:column;gap:9px">
+  <div class="tabs main">
+    <div class="tab sel" id="tMon">Monitor</div>
+    <div class="tab hostonly" id="tMod">Models</div>
+    <div class="tab hostonly" id="tLim">Limits</div>
+    <div class="tab hostonly" id="tConn">Connect</div>
+    <div class="tab" id="tNet">Network</div>
+  </div>
+
+  <div id="paneMon" class="main" style="display:flex;flex-direction:column;gap:9px">
+
+  <div class="clientonly col">
+    <div class="card">
+      <div class="sechd" style="padding:0 0 6px"><div class="lbl">Host</div><div class="sp"></div>
+        <div class="chip" id="rChip"></div></div>
+      <div class="rname" id="rHost"></div>
+      <div class="hint msg" id="rDetail"></div>
+      <div class="field" style="margin-top:7px">
+        <button class="mini" id="rRetry" style="display:none">Try again</button>
+        <button class="mini" id="rPair">Pair a host</button></div>
+    </div>
+    <div class="sec"><div class="sechd"><div class="lbl">Loaded on the host</div></div>
+      <div id="rLoaded" class="col" style="gap:6px"></div></div>
+    <div class="sec"><div class="sechd"><div class="lbl">Models on the host</div></div>
+      <div id="rModels" class="col" style="gap:6px"></div></div>
+  </div>
+
+  <div class="hostonly col">
 
   <div class="card" id="memcard">
     <div class="memtop">
@@ -284,9 +354,10 @@
     </div>
   </div>
 
+  </div><!-- /hostonly -->
   </div><!-- /paneMon -->
 
-  <div id="paneMod" style="display:none;flex-direction:column;gap:9px">
+  <div id="paneMod" class="main hostonly" style="display:none;flex-direction:column;gap:9px">
     <div class="sec" id="dlsec" style="display:none">
       <div class="sechd"><div class="lbl">Downloading</div></div>
       <div id="dls"></div>
@@ -321,7 +392,7 @@
     </div>
   </div><!-- /paneMod -->
 
-  <div id="paneLim" style="display:none;flex-direction:column;gap:9px">
+  <div id="paneLim" class="main hostonly" style="display:none;flex-direction:column;gap:9px">
     <div id="limMsg" class="empty" style="display:none"></div>
 
     <div class="card" id="limMem">
@@ -383,7 +454,7 @@
     </div>
   </div><!-- /paneLim -->
 
-  <div id="paneConn" style="display:none;flex-direction:column;gap:9px">
+  <div id="paneConn" class="main hostonly" style="display:none;flex-direction:column;gap:9px">
     <div class="card">
       <div class="lbl" style="margin-bottom:4px">Endpoints</div>
       <div class="kv"><div class="kvk">OpenAI</div>
@@ -393,8 +464,10 @@
         <div class="kvv" id="cAnt">http://127.0.0.1:8000</div>
         <button class="mini cp" data-copy="cAnt">Copy</button></div>
       <div class="kv"><div class="kvk">API key</div>
-        <div class="kvv" id="cKey">local</div>
-        <button class="mini cp" data-copy="cKey">Copy</button></div>
+        <div class="kvv">••••••••</div>
+        <button class="mini cp" id="cKeyCopy">Copy</button></div>
+      <div class="hint">This server&rsquo;s own key, for apps on this Mac only. To connect another Mac, use
+        the Network tab instead.</div>
     </div>
 
     <div class="sec">
@@ -438,11 +511,58 @@
 
   </div><!-- /paneConn -->
 
+  <div id="paneNet" class="main" style="display:none;flex-direction:column;gap:9px">
+    <div class="card hostonly">
+      <div class="lbl" style="margin-bottom:6px">Share this Mac&rsquo;s models</div>
+      <div class="field"><button class="mini" id="nShare" style="flex:1" disabled>checking…</button></div>
+      <div id="nShareInfo" style="display:none">
+        <div class="kv"><div class="kvk">Address</div><div class="kvv" id="nUrl"></div>
+          <button class="mini cp" data-copy="nUrl">Copy</button></div>
+        <div class="field" style="margin-top:7px">
+          <button class="mini go" id="nPairCopy" style="flex:1">Copy pairing code</button>
+          <button class="mini" id="nNewKey">Reset client key</button></div>
+        <div class="hint">Paste the code into oMLX Widget on the other Mac. It carries a client key that can
+          use models but cannot change anything here. Resetting it disconnects every paired Mac.</div>
+      </div>
+      <div class="errtext" id="nShareErr" style="display:none"></div>
+      <div class="hint">Traffic is plain HTTP, not encrypted: only share on a network you trust.
+        Every request needs a key. Changing sharing restarts the server.</div>
+    </div>
+
+    <div class="card clientonly">
+      <div class="sechd" style="padding:0 0 5px"><div class="lbl">Pair with a host</div><div class="sp"></div>
+        <button class="mini" id="nFind">Find hosts</button></div>
+      <div id="nHosts" class="col" style="gap:6px"></div>
+      <div class="hint">On the host: Network tab, turn sharing on, then <b>Copy pairing code</b>.</div>
+      <div class="field" style="margin-top:7px">
+        <input type="password" id="nCode" placeholder="omlx://…  pairing code" autocomplete="off" spellcheck="false">
+        <button class="mini" id="nConnect">Connect</button></div>
+      <div class="hint msg" id="nPairMsg"></div>
+      <div class="hint msg" id="nStatus"></div>
+      <div id="nPaired" style="display:none">
+        <div class="kv"><div class="kvk">Model</div><select id="nModel"></select></div>
+        <div class="kv"><div class="kvk">Hermes</div><select id="nProf"></select>
+          <button class="mini cp" id="nProfRefresh">Refresh</button></div>
+        <div class="field" style="margin-top:7px">
+          <button class="mini go" id="nApply" style="flex:1">Use as Hermes model</button>
+          <button class="mini" id="nTest">Test</button></div>
+        <div class="hint msg" id="nResult"></div>
+        <div class="field" style="margin-top:7px"><button class="mini" id="nForget">Forget this host</button></div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="lbl" style="margin-bottom:6px">This Mac&rsquo;s role</div>
+      <div class="field"><button class="mini" id="nRole" style="flex:1"></button></div>
+      <div class="hint" id="nRoleHint"></div>
+    </div>
+  </div><!-- /paneNet -->
+
 </div>
 
 <footer style="padding:0 12px 12px">
-  <button class="mini" onclick="send('admin')">Admin</button>
-  <button class="mini" onclick="send('logs')">Logs</button>
+  <button class="mini hostonly main" onclick="send('admin')">Admin</button>
+  <button class="mini hostonly" onclick="send('logs')">Logs</button>
   <button class="mini" id="upd" title="check for updates">v…</button>
   <div class="sp"></div>
   <button class="mini" id="pin">Pin</button>
@@ -457,6 +577,8 @@ const send = (action, arg='') =>
   window.webkit.messageHandlers.bridge.postMessage({action, arg});
 
 let up = false, pinned = false;
+let role = '', busy = false, BASE = 'http://127.0.0.1:8000';
+const bridge = m => window.webkit.messageHandlers.bridge.postMessage(m);
 
 $('pwr').onclick = () => send(up ? 'stop' : 'start');
 $('pin').onclick = () => {
@@ -466,15 +588,22 @@ $('pin').onclick = () => {
 };
 
 // ── tabs ──
-const panes = {tMon:'paneMon', tMod:'paneMod', tLim:'paneLim', tConn:'paneConn'};
-Object.keys(panes).forEach(t => $(t).onclick = () => {
+const panes = {tMon:'paneMon', tMod:'paneMod', tLim:'paneLim', tConn:'paneConn', tNet:'paneNet'};
+let curTab = 'tMon';
+function showTab(t) {
+  curTab = t;
   Object.entries(panes).forEach(([tab, pane]) => {
     const on = tab === t;
     $(tab).classList.toggle('sel', on);
     $(pane).style.display = on ? 'flex' : 'none';
   });
   limVisible(t === 'tLim');
-});
+  if (t === 'tNet') {
+    if (role === 'host') { if (!(share && share.working)) send('shareStatus'); }
+    else { send('remoteState'); send('hermesList'); send('findHosts'); }
+  }
+}
+Object.keys(panes).forEach(t => $(t).onclick = () => showTab(t));
 
 // ── copy ──
 const copy = text => send('copy', text);
@@ -533,7 +662,7 @@ function renderGraphs(s) {
 }
 
 const gb = b => (b/1073741824).toFixed(1) + ' GB';
-const esc = s => String(s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const esc = s => String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 
 let toastT;
 window.toast = msg => {
@@ -546,13 +675,15 @@ window.toast = msg => {
 };
 
 window.render = s => {
+  if (role !== 'host') return;
   up = !!s.up;
   if (s.alias) ALIAS = s.alias;
 
   // ── header ──
   $('dot').className = 'dot' + (up ? ' on' : '');
   $('pwr').textContent = up ? 'Stop' : 'Start';
-  $('pwr').className = up ? 'stop' : 'go';
+  $('pwr').classList.toggle('stop', up);
+  $('pwr').classList.toggle('go', !up);
 
   const act = s.activity || null;
   // oMLX also lists each exposed profile (base:profile) as a model row that
@@ -622,6 +753,7 @@ window.render = s => {
   }).join('');
 
   const per = s.per || {};
+  if (s.flags) modelFlags = s.flags;
   renderGraphs(s);
   renderModels(ms, s.tasks || [], s.profiles || {});
   renderServing(ms, s.profiles || {});
@@ -644,8 +776,8 @@ window.render = s => {
     const btn = m.is_loading
       ? '<button class="mini" disabled>…</button>'
       : m.loaded
-        ? `<button class="mini" onclick="send('unload','${esc(m.id)}')">Unload</button>`
-        : `<button class="mini" onclick="send('load','${esc(m.id)}')">Load</button>`;
+        ? `<button class="mini" data-act="unload" data-id="${esc(m.id)}">Unload</button>`
+        : `<button class="mini" data-act="load" data-id="${esc(m.id)}">Load</button>`;
     return `<div class="row ${m.loaded ? 'lit' : ''}">
       <div class="sdot ${cls}"></div>
       <div class="rmeta">
@@ -656,6 +788,8 @@ window.render = s => {
     </div>`;
   }).join('');
 
+  $('models').querySelectorAll('[data-act]').forEach(b =>
+    b.onclick = () => send(b.dataset.act, b.dataset.id));
   $('models').querySelectorAll('[data-reset]').forEach(e =>
     e.onclick = () => send('resetStats', e.dataset.reset));
 };
@@ -761,7 +895,9 @@ function copyExport(kind) {
 $('expIds').onclick   = () => copyExport('ids');
 $('expLinks').onclick = () => copyExport('links');
 
+let lastModelArgs = null;
 function renderModels(ms, tasks, profiles = servProfiles) {
+  lastModelArgs = [ms, tasks, profiles];
   // active downloads
   const live = tasks.filter(t => ['downloading','pending','retrying'].includes(t.status));
   $('dlsec').style.display = live.length ? 'flex' : 'none';
@@ -793,7 +929,7 @@ function renderModels(ms, tasks, profiles = servProfiles) {
     const size = m.estimated_size || m.actual_size || 0;
     const armed = confirming === m.id;
     const serving = m.model_alias === ALIAS;
-    return `<div class="row ${m.loaded ? 'lit' : ''}">
+    return `<div class="row tall ${m.loaded ? 'lit' : ''}"><div class="rowtop">
       <div class="sdot ${m.loaded ? 'on' : ''}"></div>
       <div class="rmeta">
         <div class="rname">${esc(m.id)}</div>
@@ -802,8 +938,10 @@ function renderModels(ms, tasks, profiles = servProfiles) {
       ${serving ? `<div class="pill">${esc([ALIAS, profileLabel(profiles, m.id)].filter(Boolean).join(' · '))}</div>`
                 : `<button class="mini" data-serve="${esc(m.id)}">Serve</button>`}
       <button class="mini ${armed ? 'danger' : ''}" data-del="${esc(m.id)}">${armed ? 'Sure?' : 'Delete'}</button>
-    </div>`;
+    </div>${switchRow(m.id)}</div>`;
   }).join('');
+  $('localModels').querySelectorAll('[data-sw]').forEach(e =>
+    e.onclick = () => flipSwitch(e.dataset.id, e.dataset.sw, !!isLoaded(ms, e.dataset.id)));
   $('localModels').querySelectorAll('[data-serve]').forEach(b =>
     b.onclick = () => send('serve', b.dataset.serve));
   $('localModels').querySelectorAll('[data-del]').forEach(b => b.onclick = () => {
@@ -818,6 +956,78 @@ function renderModels(ms, tasks, profiles = servProfiles) {
       confirmT = setTimeout(() => { confirming = null; renderModels(ms, tasks); }, 4000);
     }
   });
+}
+
+// ── load-time switches ──
+// trust_remote_code and, for Qwen4 models, the PLE table on SSD. Both only take
+// effect when a model loads.
+let modelFlags = {};                 // id -> {type, trust, ple, pleSupported, pleForced}
+let armedTrust = null, armedTrustT = null;
+const swBusy = {};
+const isQwen4 = t => /^qwen4_(moe|exp)(_text)?$/.test(String(t || '').toLowerCase().replace(/-/g, '_'));
+const isLoaded = (ms, id) => (ms.find(x => x.id === id) || {}).loaded;
+
+function switchRow(id) {
+  const f = modelFlags[id];
+  if (!f) return '';
+  const armed = armedTrust === id;
+  const sw = (key, on, off, label, title) =>
+    `<div class="tog ${on ? 'on' : ''} ${off ? 'off' : ''}" data-sw="${key}" data-id="${esc(id)}" title="${esc(title)}">` +
+    `<div class="sw"></div><span>${esc(label)}</span></div>`;
+  let out = sw('trust_remote_code', f.trust, false,
+               armed ? 'Click again to allow' : 'Trust remote code',
+               'Run Python code shipped with the model');
+  if (isQwen4(f.type)) {
+    const off = f.pleForced || (f.pleSupported === false && !f.ple);
+    out += sw('qwen4_ple_ssd_offload', f.ple || f.pleForced, off,
+              'PLE table on SSD' + (f.pleForced ? ' (required)' : ''),
+              off ? (f.pleForced ? 'This model only fits with the table on SSD' : 'This checkpoint has no separate PLE table')
+                  : 'Keeps the PLE embedding table on disk to save memory');
+  }
+  return `<div class="switches">${out}</div>` + (armed
+    ? '<div class="warnbox">This runs Python code shipped with the model, with full access to your account. ' +
+      'Only allow it for a publisher you trust.</div>' : '');
+}
+
+function redrawModels() {
+  if (lastModelArgs) renderModels(...lastModelArgs);
+}
+
+async function flipSwitch(id, key, wasLoaded) {
+  const f = modelFlags[id];
+  if (!f || swBusy[id]) return;
+  const trust = key === 'trust_remote_code';
+  if (!trust && (f.pleForced || (f.pleSupported === false && !f.ple))) return;
+  const on = !(trust ? f.trust : f.ple);
+  if (trust && on && armedTrust !== id) {
+    armedTrust = id;
+    clearTimeout(armedTrustT);
+    armedTrustT = setTimeout(() => { armedTrust = null; redrawModels(); }, 8000);
+    return redrawModels();
+  }
+  if (trust) { armedTrust = null; clearTimeout(armedTrustT); }
+  swBusy[id] = true;
+  const path = `/admin/api/models/${encodeURIComponent(id)}/settings`;
+  const r = await api('PUT', path, { [key]: on }, 60000);
+  if (!(r.status === 200 && r.json && r.json.success)) {
+    delete swBusy[id];
+    const d = r.json && r.json.detail;
+    return toast(typeof d === 'string' ? d : 'could not change the model settings');
+  }
+  if (trust) f.trust = on; else f.ple = on;
+  redrawModels();
+  const j = r.json;
+  if (j.reload_deferred) {
+    toast('saved — the model reloads once its current request finishes');
+  } else if (wasLoaded && j.auto_unloaded && !j.auto_reloaded) {
+    toast('reloading ' + id + '…');
+    const lr = await api('POST', `/v1/models/${encodeURIComponent(id)}/load`, undefined, 310000);
+    toast(lr.status === 200 ? 'saved — model reloaded' : 'saved — the model did not reload, check the logs');
+  } else {
+    toast(wasLoaded ? 'saved' : 'saved — applies when the model loads');
+  }
+  delete swBusy[id];
+  send('refreshModels');
 }
 
 // search results come back from Swift
@@ -1211,76 +1421,174 @@ function limRenderCaches() {
   $('limConc').textContent = (d.scheduler || {}).max_concurrent_requests || '—';
 }
 
-// ── updater ──
-let upd = null;   // populated by window.onUpdate
+// ── app updates ──
+let upd = null;   // the release on offer, from window.onUpdate
+let appVersion = '';
 
 window.onVersion = v => {
+  appVersion = v.version;
   if (!upd) $('upd').textContent = 'v' + v.version;
-  $('upd').title = `version ${v.version} · build ${v.commit} — click to check for updates`;
+  $('upd').title = `version ${v.version} — click to check for updates`;
 };
 
 window.onUpdate = u => {
   if (u.error) { toast(u.error); return; }
   if (u.available) {
     upd = u;
-    $('upd').textContent = 'Update';
+    $('upd').textContent = 'Update to ' + u.latest;
     $('upd').classList.add('avail');
-    $('upd').title = `${u.current} → ${u.latest}` + (u.subject ? ` — ${u.subject}` : '') +
-                     '  (click to install and restart)';
+    $('upd').title = `${u.version} → ${u.latest}  (click to install and restart)`;
     toast('update available: ' + u.latest);
   } else {
     upd = null;
     $('upd').classList.remove('avail');
-    $('upd').textContent = 'v' + (u.version || '');
-    $('upd').title = u.unknown
-      ? 'this build has no commit stamp — rebuild from a git clone to enable updates'
-      : `up to date (${u.current})`;
-    toast(u.unknown ? 'no commit stamp — updates disabled' : 'up to date');
+    $('upd').textContent = 'v' + (u.version || appVersion);
+    $('upd').title = 'up to date';
+    toast('up to date');
   }
 };
+window.onUpdating = on => { $('upd').disabled = !!on; };
+$('upd').onclick = () => send(upd ? 'applyUpdate' : 'checkUpdate');
 
-// ── oMLX server version ──
-let omlxUpd = null, oArmed = false, oArmT = null;
+// ── engine ──
+let engine = null, oArmed = false, oArmT = null;
 
-window.onOmlxUpdate = u => {
-  if (!u || u.error) { $('oSub').textContent = u?.error || 'version check failed'; return; }
-  $('oBtn').disabled = false;   // re-enable after an update attempt
-  $('oVer').textContent = u.installed || '?';
-  omlxUpd = u.available ? u : null;
-  $('oDot').className = 'sdot' + (u.available ? ' load' : ' on');
-  if (u.available) {
-    $('oSub').innerHTML = `<span class="warn">${esc(u.latest)} available</span>`;
-    $('oBtn').style.display = '';
-    $('oBtn').textContent = 'Update';
-    $('oBtn').className = 'mini';
+function paintEngine() {
+  const e = engine;
+  if (!e) return;
+  $('oVer').textContent = e.version || '?';
+  const avail = !!e.available;
+  $('oDot').className = 'sdot' + (avail ? ' load' : ' on');
+  if (avail) {
+    $('oSub').innerHTML = `<span class="warn">${esc(e.latest)} available</span>` +
+      (e.kind === 'venv' ? ' · switches to the app engine' : '');
   } else {
-    $('oSub').textContent = 'up to date';
-    $('oBtn').style.display = '';
-    $('oBtn').textContent = 'Check';
+    $('oSub').textContent = e.checkError ? e.checkError : 'up to date';
+  }
+  $('oSub').title = $('oSub').textContent;
+  $('oBtn').style.display = '';
+  $('oBtn').disabled = busy;
+  if (!oArmed) {
+    $('oBtn').textContent = avail ? 'Update' : 'Check';
     $('oBtn').className = 'mini';
   }
+}
+window.onEngine = e => {
+  if (!e || e.ok !== true) {
+    $('oSub').textContent = (e && e.error) || 'version check failed';
+    return;
+  }
+  engine = e;
+  paintEngine();
 };
 
 $('oBtn').onclick = () => {
-  if (!omlxUpd) { $('oSub').textContent = 'checking…'; return send('omlxCheck'); }
+  if (!engine || !engine.available) { $('oSub').textContent = 'checking…'; return send('engineCheck'); }
   if (!oArmed) {
     // Applying restarts the server and drops in-flight requests.
     oArmed = true;
     $('oBtn').textContent = 'Restart server?';
     $('oBtn').className = 'mini danger';
     clearTimeout(oArmT);
-    oArmT = setTimeout(() => {
-      oArmed = false;
-      $('oBtn').textContent = 'Update';
-      $('oBtn').className = 'mini';
-    }, 5000);
+    oArmT = setTimeout(() => { oArmed = false; paintEngine(); }, 5000);
     return;
   }
   oArmed = false; clearTimeout(oArmT);
   $('oBtn').textContent = '…';
   $('oBtn').disabled = true;
-  $('oSub').textContent = 'updating — this takes a minute';
-  send('omlxUpdate', omlxUpd.latest_tag);
+  $('oSub').textContent = 'updating…';
+  send('engineUpdate', engine.latest);
+};
+
+// ── first run and install ──
+const STEPS = {checking:'Finding the latest release', downloading:'Downloading', verifying:'Verifying',
+               installing:'Installing', starting:'Starting the server'};
+
+window.onInstall = p => {
+  const name = STEPS[p.step] || p.step || 'Working';
+  const pct = typeof p.progress === 'number' ? Math.max(0, Math.min(100, Math.round(p.progress * 100))) : null;
+  const text = name + (pct === null ? '…' : ` ${pct}%`);
+  $('iStep').textContent = text;
+  $('iFill').style.width = (pct === null ? 100 : pct) + '%';
+  $('iFill').style.opacity = pct === null ? '.35' : '1';
+  $('oSub').textContent = text;
+};
+
+window.onState = s => {
+  const changed = s.role !== role;
+  role = s.role;
+  busy = !!s.busy;
+  if (s.base && s.base !== BASE) BASE = s.base;
+  $('cOai').textContent = BASE + '/v1';
+  $('cAnt').textContent = BASE;
+  const cl = document.body.classList;
+  cl.toggle('host', role === 'host');
+  cl.toggle('client', role === 'client');
+  cl.toggle('setup', !!s.setup);
+
+  $('sChoose').style.display = s.setup === 'choose' ? 'flex' : 'none';
+  $('sInstall').style.display = s.setup === 'install' ? 'flex' : 'none';
+  if (s.setup === 'install') {
+    const failed = !s.installing;
+    $('iRun').style.display = failed ? 'none' : '';
+    $('iFail').style.display = failed ? '' : 'none';
+    $('iClient').style.display = failed ? '' : 'none';
+    if (failed) {
+      $('iStep').textContent = s.installError ? 'The install did not finish' : 'oMLX is not installed yet';
+      $('iErr').textContent = s.installError || '';
+      $('iRetry').textContent = s.installError ? 'Retry' : 'Install oMLX';
+      $('iSkip').style.display = s.hasEngine ? '' : 'none';
+    } else if (!$('iStep').textContent || !/…|%/.test($('iStep').textContent)) {
+      $('iStep').textContent = 'Starting…';
+    }
+  }
+  if (s.setup) {
+    $('state').textContent = s.installing ? 'installing' : 'setup';
+    $('dot').className = 'dot' + (s.installing ? ' busy' : '');
+  }
+
+  $('pwr').disabled = busy;
+  $('nRole').textContent = role === 'client' ? 'Run models on this Mac instead' : 'Use another Mac’s models instead';
+  $('nRole').disabled = busy;
+  $('nRoleHint').textContent = role === 'client'
+    ? 'This Mac uses models from a paired host.'
+    : 'This Mac runs models. Switching does not stop a running server: press Stop first if you want it off.';
+  if (engine) paintEngine();
+  if (changed) {
+    disarmRole();
+    share = null; paintShare();
+    if (role === 'client' && !s.setup) $('state').textContent = 'remote host';
+    if (role === 'host' && !s.setup) $('state').textContent = 'connecting…';
+    // a client has nothing to do until it is paired, so start there
+    showTab(role === 'client' && !s.paired ? 'tNet' : 'tMon');
+  }
+};
+
+$('cHost').onclick = () => send('chooseRole', 'host');
+$('cClient').onclick = () => send('chooseRole', 'client');
+$('iRetry').onclick = () => { $('iStep').textContent = ''; send('install'); };
+$('iSkip').onclick = () => send('dismissInstallError');
+$('iClient').onclick = () => send('setRole', 'client');
+
+let roleArmed = false, roleT = null;
+function disarmRole() {
+  roleArmed = false; clearTimeout(roleT);
+  $('nRole').className = 'mini';
+}
+$('nRole').onclick = () => {
+  const next = role === 'client' ? 'host' : 'client';
+  if (!roleArmed) {
+    roleArmed = true;
+    $('nRole').textContent = 'Click again to switch';
+    $('nRole').className = 'mini danger';
+    roleT = setTimeout(() => {
+      disarmRole();
+      $('nRole').textContent = role === 'client' ? 'Run models on this Mac instead' : 'Use another Mac’s models instead';
+    }, 5000);
+    return;
+  }
+  disarmRole();
+  send('setRole', next);
 };
 
 // ── hermes ──
@@ -1441,8 +1749,8 @@ function renderConnect(ms) {
 `providers:
   omlx:
     name: oMLX
-    base_url: http://127.0.0.1:8000/v1
-    api_key: local
+    base_url: ${BASE}/v1
+    api_key: <API key above>
     api_mode: chat_completions
     default_model: ${model}
 model:
@@ -1456,6 +1764,212 @@ omlx launch hermes --model ${model}
 # or, for a named profile
 HERMES_HOME=~/.hermes/profiles/<name> hermes chat --tui`;
 }
+
+// ── sharing (host) ──
+let share = null;     // last answer from engine.sh, without the pairing code
+let newKeyArmed = false, newKeyT = null;
+
+function paintShare() {
+  const s = share || {};
+  const known = typeof s.enabled === 'boolean';
+  $('nShare').textContent = s.working ? 'restarting server…'
+    : !known ? (s.error ? 'Check sharing again' : 'checking…')
+    : s.enabled ? 'Sharing on — turn off' : 'Share on my network';
+  $('nShare').className = 'mini ' + (known && s.enabled ? 'danger' : 'go');
+  $('nShare').disabled = !!s.working || (!known && !s.error);
+  $('nShareInfo').style.display = known && s.enabled ? 'block' : 'none';
+  $('nUrl').textContent = s.url || '';
+  $('nPairCopy').disabled = !!s.working || !s.canPair;
+  $('nNewKey').disabled = !!s.working;
+  $('nShareErr').style.display = s.error ? '' : 'none';
+  $('nShareErr').textContent = s.error || '';
+}
+let shareError = '';   // why the last change failed, kept across the re-check
+window.onShare = s => {
+  if (s.working) {
+    shareError = '';
+    share = Object.assign({}, share, {working: true, error: ''});
+  } else if (s.ok) {
+    share = Object.assign({}, s, {error: shareError});
+    shareError = '';
+  } else if (share && share.working) {
+    // the change failed: show why, and ask what state the server is in now
+    shareError = s.error;
+    share = {error: s.error};
+    send('shareStatus');
+  } else {
+    share = {error: shareError || s.error};
+    shareError = '';
+  }
+  paintShare();
+};
+$('nShare').onclick = () => {
+  if (!share || typeof share.enabled !== 'boolean') { share = null; paintShare(); return send('shareStatus'); }
+  send('share', share.enabled ? 'off' : 'on');
+};
+$('nPairCopy').onclick = () => send('copyPairing');
+$('nNewKey').onclick = () => {
+  if (!newKeyArmed) {
+    newKeyArmed = true;
+    $('nNewKey').textContent = 'Disconnect all clients?';
+    $('nNewKey').className = 'mini danger';
+    newKeyT = setTimeout(() => {
+      newKeyArmed = false; $('nNewKey').textContent = 'Reset client key'; $('nNewKey').className = 'mini';
+    }, 5000);
+    return;
+  }
+  newKeyArmed = false; clearTimeout(newKeyT);
+  $('nNewKey').textContent = 'Reset client key'; $('nNewKey').className = 'mini';
+  send('share', 'newkey');
+};
+$('cKeyCopy').onclick = () => send('copyKey');
+
+// ── client ──
+let remoteInfo = null, hostList = [];
+const CHIP = {ok:['ok','connected'], connecting:['warn','connecting'], unreachable:['crit','unreachable'],
+              rejected:['crit','key rejected'], error:['warn','problem'], unpaired:['','not paired']};
+const emptyRow = t => `<div class="empty">${esc(t)}</div>`;
+const modelRow = (m, sub) => `<div class="row ${m.loaded ? 'lit' : ''}">
+  <div class="sdot ${m.loaded ? 'on' : ''}"></div>
+  <div class="rmeta"><div class="rname">${esc(m.id)}</div><div class="rsub">${esc(sub)}</div></div></div>`;
+const ctxText = m => m.ctx ? Math.round(m.ctx / 1024) + 'K ctx' : 'context not reported';
+
+window.onRemote = r => {
+  const wasOk = !!remoteInfo && remoteInfo.state === 'ok';
+  remoteInfo = r;
+  if (role !== 'client') return;
+  const st = r.state, chip = CHIP[st] || CHIP.error, ok = st === 'ok';
+  const real = (r.models || []).filter(m => !m.alias);
+  const loaded = real.filter(m => m.loaded);
+  $('dot').className = 'dot' + (ok ? ' on' : st === 'connecting' ? ' busy' : '');
+  $('state').textContent = 'remote host · ' + chip[1];
+  $('rChip').className = 'chip ' + chip[0];
+  $('rChip').textContent = chip[1];
+  $('rHost').textContent = r.host || 'No host paired';
+  $('rDetail').textContent = ok
+    ? [r.version ? 'oMLX ' + r.version : '', r.active ? r.active + ' active' : '', r.waiting ? r.waiting + ' queued' : '']
+        .filter(Boolean).join(' · ')
+    : (r.detail || (st === 'unpaired' ? 'Pair with a Mac that is sharing its models.' : ''));
+  $('rDetail').classList.toggle('bad', st === 'unreachable' || st === 'rejected');
+  if (wasOk && !ok) { $('nPairMsg').textContent = ''; $('nResult').textContent = ''; }
+  $('rRetry').style.display = r.origin && !ok ? '' : 'none';
+  $('rPair').textContent = r.origin ? 'Pairing settings' : 'Pair a host';
+  $('rLoaded').innerHTML = !ok ? emptyRow('—')
+    : loaded.length ? loaded.map(m => modelRow(m, ctxText(m))).join('') : emptyRow('nothing loaded right now');
+  $('rModels').innerHTML = !ok ? emptyRow('—')
+    : real.length ? real.map(m => modelRow(m, ctxText(m))).join('') : emptyRow('the host has no models');
+
+  $('nStatus').innerHTML = !r.origin ? ''
+    : ok ? `<span class="ok">✓ Connected to ${esc(r.host)}</span>`
+    : `<span class="${st === 'connecting' ? 'warn' : 'bad'}">${esc(r.detail || ('Connecting to ' + r.host + '…'))}</span>`;
+  $('nPaired').style.display = r.origin ? '' : 'none';
+  const list = r.models || [];
+  const keep = $('nModel').value;
+  const pick = list.some(m => m.id === keep) ? keep
+             : (list.find(m => m.alias) || list.find(m => m.loaded) || list[0] || {}).id || '';
+  fillSelect($('nModel'),
+    list.length ? list.map(m => [m.id, m.alias ? `${m.id} (→ ${m.target})` : m.id + (m.loaded ? '  ●' : '')])
+                : [['', 'no models available']], pick, !list.length);
+  $('nApply').disabled = !ok || !list.length || !$('nProf').value;
+  $('nTest').disabled = !ok || !list.length;
+  paintHosts();
+};
+
+$('rRetry').onclick = () => send('retryHost');
+$('rPair').onclick = () => showTab('tNet');
+
+function paintHosts() {
+  if (!hostList.length) {
+    $('nHosts').innerHTML = emptyRow('looking for hosts on your network…');
+    return;
+  }
+  const mine = ((remoteInfo && remoteInfo.origin) || '').replace('http://', '').toLowerCase();
+  $('nHosts').innerHTML = hostList.map(h => `<div class="row"><div class="sdot on"></div>
+    <div class="rmeta"><div class="rname">${esc(h.name)}</div><div class="rsub">${esc(h.address)}</div></div>
+    ${h.address.toLowerCase() === mine ? '<div class="pill">paired</div>' : ''}</div>`).join('');
+}
+window.onHosts = hosts => { hostList = hosts; paintHosts(); };
+$('nFind').onclick = () => send('findHosts');
+
+function doPair() {
+  const code = $('nCode').value.trim();
+  if (!code) return toast('paste the pairing code from the host');
+  $('nPairMsg').textContent = 'connecting…';
+  send('pair', code);
+}
+$('nConnect').onclick = doPair;
+$('nCode').onkeydown = e => { if (e.key === 'Enter') doPair(); };
+window.onPaired = r => {
+  if (r.ok || /^Saved\./.test(r.detail)) $('nCode').value = '';
+  $('nPairMsg').innerHTML = r.ok ? `<span class="ok">✓ ${esc(r.detail)}</span>`
+                                : `<span class="bad">${esc(r.detail)}</span>`;
+  $('nResult').textContent = '';
+};
+$('nTest').onclick = () => { $('nResult').textContent = 'testing…'; send('remoteTest', $('nModel').value); };
+window.onRemoteTest = r => {
+  $('nResult').innerHTML = r.ok
+    ? `<span class="ok">✓ ${esc(r.model)} answered</span>`
+    : `<span class="bad">✗ ${r.status ? 'HTTP ' + esc(r.status) + ' ' : ''}${esc(r.detail || '')}</span>`;
+};
+$('nApply').onclick = () => {
+  if (!$('nModel').value) return toast('pick a model');
+  if (!$('nProf').value) return toast('pick a Hermes profile');
+  const sel = $('nProf').selectedOptions[0];
+  // Rewriting the primary profile is worth a second look.
+  if (sel && sel.textContent === 'default' && !applyArmed) {
+    applyArmed = true;
+    $('nApply').textContent = 'Overwrite default profile?';
+    $('nApply').className = 'mini danger';
+    applyT = setTimeout(disarmApply, 5000);
+    return;
+  }
+  disarmApply();
+  $('nResult').textContent = 'writing profile…';
+  bridge({action: 'remoteApply', model: $('nModel').value, home: $('nProf').value});
+};
+let applyArmed = false, applyT = null;
+function disarmApply() {
+  applyArmed = false; clearTimeout(applyT);
+  $('nApply').textContent = 'Use as Hermes model';
+  $('nApply').className = 'mini go';
+}
+$('nProf').onchange = disarmApply;
+window.onRemoteApplied = r => {
+  $('nResult').innerHTML = `<span class="${r.ok ? 'ok' : 'bad'}">${esc(r.detail)}</span>`;
+};
+$('nProfRefresh').onclick = () => send('hermesList');
+let forgetArmed = false, forgetT = null;
+$('nForget').onclick = () => {
+  if (!forgetArmed) {
+    forgetArmed = true;
+    $('nForget').textContent = 'Click again to forget';
+    $('nForget').className = 'mini danger';
+    forgetT = setTimeout(() => {
+      forgetArmed = false; $('nForget').textContent = 'Forget this host'; $('nForget').className = 'mini';
+    }, 5000);
+    return;
+  }
+  forgetArmed = false; clearTimeout(forgetT);
+  $('nForget').textContent = 'Forget this host'; $('nForget').className = 'mini';
+  $('nPairMsg').textContent = '';
+  send('forgetHost');
+};
+
+// Hermes profiles feed both the Connect tab and the client's picker.
+const showProfiles = window.onHermes;
+window.onHermes = d => {
+  if (role === 'host') return showProfiles(d);
+  const list = (d && d.profiles) || [];
+  const keep = $('nProf').value;
+  const pick = list.some(p => p.home === keep) ? keep
+    : (list.find(p => p.wired) || list.find(p => p.name !== 'default') || list[0] || {}).home || '';
+  delete $('nProf').dataset.sig;
+  fillSelect($('nProf'), list.length ? list.map(p => [p.home, p.name]) : [['', 'no profiles found']],
+             pick, !list.length);
+  if (d && d.error) $('nResult').innerHTML = `<span class="bad">${esc(d.error)}</span>`;
+  if (remoteInfo) window.onRemote(remoteInfo);
+};
+paintHosts();
 </script>
 </body>
 </html>

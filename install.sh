@@ -1,231 +1,82 @@
 #!/bin/zsh
-# oMLX Widget installer — sets up oMLX and the widget under ~/AI.
+# Install oMLX Widget from its latest GitHub release. Needs no developer tools.
 #
 #   curl -fsSL https://raw.githubusercontent.com/ooberguts/oMLX-widget/main/install.sh | zsh
 #
-# Everything lives in one tree. Nothing goes into system Python, and Homebrew
-# is not required or installed.
-#
-#   AI_ROOT=/somewhere/else   install elsewhere (default ~/AI)
-#   OMLX_REF=v0.7.0.dev4      pin the oMLX version (default: latest tag)
-#   WITH_KERNELS=0            skip the Metal kernel build
-#   WIDGET_ONLY=1             only rebuild the widget
-set -euo pipefail
+# The app sets up the oMLX engine itself on first launch.
+# For tests: OMLX_WIDGET_DIR, OMLX_WIDGET_RELEASE_JSON, OMLX_NO_OPEN=1.
 
-AI_ROOT="${AI_ROOT:-$HOME/AI}"
-WIDGET_REPO="https://github.com/ooberguts/oMLX-widget.git"
-OMLX_REPO="https://github.com/jundot/omlx.git"
-PORT="${OMLX_PORT:-8000}"
+# Everything is inside a function so a cut-off download runs nothing.
+omlx_widget_install() {
+  setopt local_options pipefail
+  local repo="ooberguts/oMLX-widget" asset="oMLX-Widget.zip" name="oMLX Widget.app"
+  die() { print -u2 -- "Error: $1"; return 1; }
 
-say()  { print -P "%F{cyan}==>%f $*"; }
-warn() { print -P "%F{yellow}  !%f $*"; }
-die()  { print -P "%F{red}  x%f $*"; exit 1; }
+  [[ "$(uname -s)" == Darwin ]] || { die "this is a macOS app"; return 1; }
+  [[ "$(sysctl -n hw.optional.arm64 2>/dev/null)" == 1 ]] \
+    || { die "oMLX Widget needs a Mac with Apple Silicon"; return 1; }
 
-# ── preflight ────────────────────────────────────────────────────────────────
-[[ "$(uname -s)" == "Darwin" ]] || die "macOS only"
-[[ "$(uname -m)" == "arm64"  ]] || die "Apple Silicon only"
-xcode-select -p >/dev/null 2>&1 || die "Command Line Tools missing — run: xcode-select --install"
-command -v swiftc >/dev/null || die "swiftc missing — run: xcode-select --install"
+  local work
+  work="$(mktemp -d "${TMPDIR:-/tmp}/omlx-widget.XXXXXX")" || { die "no temporary folder"; return 1; }
+  {
+    local json="$work/release.json" proto='=https'
+    if [[ -n "${OMLX_WIDGET_RELEASE_JSON:-}" ]]; then
+      cp "$OMLX_WIDGET_RELEASE_JSON" "$json" || { die "cannot read the release file"; return 1; }
+      proto='=https,file'
+    else
+      curl -fsSL --proto '=https' --max-time 30 -o "$json" \
+        "https://api.github.com/repos/$repo/releases/latest" \
+        || { die "could not reach GitHub to find the latest release"; return 1; }
+    fi
 
-RAM_GB=$(( $(sysctl -n hw.memsize) / 1073741824 ))
-# Leave headroom for the OS; the guard is a ceiling, not a reservation.
-GUARD_GB=$(( RAM_GB > 32 ? RAM_GB - 15 : RAM_GB / 2 ))
-say "macOS on Apple Silicon, ${RAM_GB} GB — memory guard will be ${GUARD_GB} GB"
+    local i=0 found url="" digest=""
+    while found="$(plutil -extract assets.$i.name raw -o - "$json" 2>/dev/null)"; do
+      if [[ "$found" == "$asset" ]]; then
+        url="$(plutil -extract assets.$i.browser_download_url raw -o - "$json" 2>/dev/null)"
+        digest="$(plutil -extract assets.$i.digest raw -o - "$json" 2>/dev/null)"
+        break
+      fi
+      (( i++ ))
+    done
+    [[ -n "$url" ]] || { die "the latest release has no $asset"; return 1; }
+    [[ "$digest" == sha256:* ]] || { die "the release lists no checksum, so it cannot be verified"; return 1; }
 
-mkdir -p "$AI_ROOT"/{models,omlx/bin,omlx/data,cache/kv,logs,apps}
+    print "Downloading oMLX Widget..."
+    curl -fL --progress-bar --proto "$proto" --proto-redir '=https' --retry 3 -o "$work/$asset" "$url" \
+      || { die "the download failed"; return 1; }
+    [[ "sha256:$(shasum -a 256 "$work/$asset" | awk '{print $1}')" == "$digest" ]] \
+      || { die "the download does not match its published checksum; nothing was installed"; return 1; }
 
-# ── widget ───────────────────────────────────────────────────────────────────
-say "fetching the widget"
-WSRC="$AI_ROOT/apps/OMLXWidget"
-if [[ -d "$WSRC/.git" ]]; then
-  git -C "$WSRC" pull --ff-only --quiet || warn "could not fast-forward the widget; leaving it alone"
-else
-  rm -rf "$WSRC"
-  git clone --quiet "$WIDGET_REPO" "$WSRC"
-fi
+    ditto -x -k "$work/$asset" "$work/unpacked" || { die "could not unpack the download"; return 1; }
+    local new="$work/unpacked/$name"
+    [[ -d "$new" ]] || { die "the download does not contain $name"; return 1; }
+    codesign --verify --deep --strict "$new" 2>/dev/null \
+      || { die "the downloaded app is damaged; nothing was installed"; return 1; }
 
-if [[ "${WIDGET_ONLY:-0}" == "1" ]]; then
-  say "building the widget"
-  OMLX_WIDGET_APP="$AI_ROOT/apps/oMLX Widget.app" "$WSRC/build.sh"
-  say "done — open \"$AI_ROOT/apps/oMLX Widget.app\""
-  exit 0
-fi
+    local dir="${OMLX_WIDGET_DIR:-/Applications}"
+    [[ -n "${OMLX_WIDGET_DIR:-}" || -w "$dir" ]] || dir="$HOME/Applications"
+    mkdir -p "$dir" || { die "cannot create $dir"; return 1; }
+    local dest="$dir/$name" old="$dir/$name.old"
 
-# ── python, via uv (never the system interpreter) ────────────────────────────
-if ! command -v uv >/dev/null && [[ ! -x "$HOME/.local/bin/uv" ]]; then
-  say "installing uv"
-  curl -LsSf https://astral.sh/uv/install.sh | sh >/dev/null
-fi
-export PATH="$HOME/.local/bin:$PATH"
-uv python install 3.12 >/dev/null 2>&1 || true
+    [[ -z "${OMLX_NO_OPEN:-}" ]] && pkill -x -U $UID OMLXWidget 2>/dev/null
+    if [[ -e "$dest" ]]; then
+      rm -rf "$old"
+      mv "$dest" "$old" || { die "could not move the existing copy aside"; return 1; }
+    fi
+    if ! ditto "$new" "$dest"; then
+      rm -rf "$dest"
+      [[ -e "$old" ]] && mv "$old" "$dest"
+      die "could not copy the app to $dir"; return 1
+    fi
 
-# ── oMLX ─────────────────────────────────────────────────────────────────────
-OSRC="$AI_ROOT/omlx/src"
-if [[ -d "$OSRC/.git" ]]; then
-  git -C "$OSRC" fetch --tags --quiet
-else
-  say "cloning oMLX"
-  git clone --quiet "$OMLX_REPO" "$OSRC"
-fi
-REF="${OMLX_REF:-$(git -C "$OSRC" tag --sort=-v:refname | head -1)}"
-say "checking out oMLX $REF"
-git -C "$OSRC" checkout --quiet "$REF"
-
-say "creating the virtualenv"
-uv venv --python 3.12 "$AI_ROOT/omlx/.venv" >/dev/null
-
-# oMLX's Metal kernels (Bonsai ternary decode, Qwen3.5 prefill and friends) are
-# opt-in. They need cmake + ninja *and* the Metal shader compiler, which ships
-# with full Xcode — the Command Line Tools alone do not include it.
-KERNEL_ENV=()
-if [[ "${WITH_KERNELS:-1}" != "1" ]]; then
-  say "installing oMLX without Metal kernels (WITH_KERNELS=0)"
-elif ! xcrun -sdk macosx metal --version >/dev/null 2>&1; then
-  warn "Metal compiler not found — skipping the custom kernels."
-  warn "They need full Xcode, not just the Command Line Tools. Without them"
-  warn "oMLX still works, but Bonsai/ternary models fall back to slower paths."
-  warn "To add them later: install Xcode, then"
-  warn "  sudo xcode-select -s /Applications/Xcode.app/Contents/Developer"
-  warn "  WITH_KERNELS=1 curl -fsSL <installer> | zsh"
-else
-  say "installing cmake + ninja for the Metal kernels"
-  if VIRTUAL_ENV="$AI_ROOT/omlx/.venv" uv pip install --quiet cmake ninja; then
-    KERNEL_ENV=(OMLX_WITH_CUSTOM_KERNEL=1)
-    say "building oMLX with Metal kernels (several minutes)"
-  else
-    warn "cmake/ninja unavailable — skipping kernels"
-  fi
-fi
-
-install_omlx() {
-  env "$@" VIRTUAL_ENV="$AI_ROOT/omlx/.venv" \
-    PATH="$AI_ROOT/omlx/.venv/bin:$PATH" \
-    uv pip install --quiet -e "$OSRC"
+    print "Installed: $dest"
+    [[ -e "$old" ]] && print "Previous copy kept at: $old"
+    if [[ -e "$HOME/AI/apps/$name" && "$dest" != "$HOME/AI/apps/$name" ]]; then
+      print "An older copy is still at $HOME/AI/apps/$name; you can delete it."
+    fi
+    [[ -n "${OMLX_NO_OPEN:-}" ]] || open "$dest"
+  } always {
+    rm -rf "$work"
+  }
 }
-
-if ! install_omlx "${KERNEL_ENV[@]}"; then
-  if (( ${#KERNEL_ENV[@]} )); then
-    # A kernel build failure must not leave a half-installed tree.
-    warn "kernel build failed — retrying without the custom kernels"
-    install_omlx || die "oMLX install failed"
-  else
-    die "oMLX install failed"
-  fi
-fi
-
-# ── control script ───────────────────────────────────────────────────────────
-say "writing omlxctl"
-cat > "$AI_ROOT/omlx/bin/omlxctl" <<CTL
-#!/bin/zsh
-# oMLX control script. Generated by install.sh — safe to edit.
-set -u
-AI_ROOT="$AI_ROOT"
-OMLX="\$AI_ROOT/omlx/.venv/bin/omlx"
-LABEL="ai.omlx.server"
-PLIST="\$HOME/Library/LaunchAgents/\$LABEL.plist"
-PORT="\${OMLX_PORT:-$PORT}"
-
-case "\${1:-}" in
-  start)   launchctl bootstrap "gui/\$UID" "\$PLIST" 2>/dev/null \\
-             || launchctl kickstart -k "gui/\$UID/\$LABEL"; echo "starting oMLX on port \$PORT" ;;
-  stop)    launchctl bootout "gui/\$UID/\$LABEL" 2>/dev/null \\
-             || launchctl kill TERM "gui/\$UID/\$LABEL" 2>/dev/null; echo "stopped oMLX" ;;
-  restart) "\$0" stop >/dev/null 2>&1; sleep 1; "\$0" start ;;
-  status)  curl -sf --max-time 2 "http://127.0.0.1:\$PORT/v1/models" >/dev/null 2>&1 \\
-             && echo running || echo stopped ;;
-  serve)
-    exec "\$OMLX" serve \\
-      --base-path "\$AI_ROOT/omlx/data" \\
-      --model-dir "\$AI_ROOT/models" \\
-      --paged-ssd-cache-dir "\$AI_ROOT/cache/kv" \\
-      --paged-ssd-cache-max-size 200GB \\
-      --hot-cache-max-size 8GB --hot-cache-write-through \\
-      --memory-guard-gb "\${OMLX_MEM_GB:-$GUARD_GB}" \\
-      --max-concurrent-requests 1 \\
-      --host 127.0.0.1 --port "\$PORT" --log-level info ;;
-  *) echo "usage: omlxctl {start|stop|restart|status|serve}" >&2; exit 2 ;;
-esac
-CTL
-chmod +x "$AI_ROOT/omlx/bin/omlxctl"
-
-# ── launch agent ─────────────────────────────────────────────────────────────
-# One label per machine. If an agent already exists for a *different* root,
-# refuse rather than hijack the server that is already running.
-PLIST_PATH="$HOME/Library/LaunchAgents/ai.omlx.server.plist"
-if [[ "${SKIP_SERVICE:-0}" == "1" ]]; then
-  warn "SKIP_SERVICE=1 — not installing the LaunchAgent or starting the server"
-elif [[ -f "$PLIST_PATH" ]] && ! grep -q "$AI_ROOT/omlx/bin/omlxctl" "$PLIST_PATH"; then
-  warn "a LaunchAgent already exists for another install:"
-  warn "  $(grep -o '/[^<]*omlxctl' "$PLIST_PATH" | head -1)"
-  warn "leaving it alone. Re-run with SKIP_SERVICE=1, or remove it first:"
-  warn "  launchctl bootout gui/\$UID/ai.omlx.server; rm '$PLIST_PATH'"
-  SKIP_SERVICE=1
-fi
-
-if [[ "${SKIP_SERVICE:-0}" != "1" ]]; then
-mkdir -p "$HOME/Library/LaunchAgents"
-cat > "$PLIST_PATH" <<PL
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>Label</key><string>ai.omlx.server</string>
-  <key>ProgramArguments</key>
-  <array><string>$AI_ROOT/omlx/bin/omlxctl</string><string>serve</string></array>
-  <key>RunAtLoad</key><true/>
-  <key>KeepAlive</key><false/>
-  <key>StandardOutPath</key><string>$AI_ROOT/logs/omlx.out.log</string>
-  <key>StandardErrorPath</key><string>$AI_ROOT/logs/omlx.err.log</string>
-  <key>WorkingDirectory</key><string>$AI_ROOT</string>
-  <key>ProcessType</key><string>Interactive</string>
-</dict>
-</plist>
-PL
-fi
-
-# ── widget build ─────────────────────────────────────────────────────────────
-say "building the widget"
-OMLX_WIDGET_APP="$AI_ROOT/apps/oMLX Widget.app" "$WSRC/build.sh"
-
-# ── start and open the local admin API for the widget ────────────────────────
-if [[ "${SKIP_SERVICE:-0}" == "1" ]]; then
-  say "skipping server start"
-else
-say "starting oMLX"
-"$AI_ROOT/omlx/bin/omlxctl" start >/dev/null 2>&1 || true
-for i in {1..30}; do
-  [[ "$("$AI_ROOT/omlx/bin/omlxctl" status)" == "running" ]] && break
-  sleep 1
-done
-
-# The widget reads /admin/api/*. Safe here only because oMLX binds to loopback.
-SETTINGS="$AI_ROOT/omlx/data/settings.json"
-if [[ -f "$SETTINGS" ]]; then
-  /usr/bin/python3 - "$SETTINGS" <<'PYS' || true
-import json, sys
-p = sys.argv[1]
-d = json.load(open(p))
-d.setdefault("auth", {})["skip_api_key_verification"] = True
-d.setdefault("idle_timeout", {})["idle_timeout_seconds"] = 900
-json.dump(d, open(p, "w"), indent=2)
-PYS
-  "$AI_ROOT/omlx/bin/omlxctl" restart >/dev/null 2>&1 || true
-fi
-fi
-
-print
-say "installed"
-cat <<DONE
-
-  root        $AI_ROOT
-  models      $AI_ROOT/models
-  server      http://127.0.0.1:$PORT   (omlxctl start|stop|status)
-  widget      $AI_ROOT/apps/oMLX Widget.app
-
-  open "$AI_ROOT/apps/oMLX Widget.app"
-
-  Add ~/AI/omlx/bin to your PATH for omlxctl:
-    echo 'export PATH="$AI_ROOT/omlx/bin:\$PATH"' >> ~/.zshrc
-
-  No models yet — use the widget's Models tab to download one.
-DONE
+omlx_widget_install
