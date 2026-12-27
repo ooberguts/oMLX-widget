@@ -48,6 +48,41 @@ It needs only the widget and Hermes Agent.
 
 Allow the widget to access the local network if macOS asks.
 
+## Windows PCs
+
+A Windows PC can use a Mac's models with **oMLX Client**, a single program for
+64-bit Windows 10 and 11. It does not run models.
+
+1. Download `oMLX-Client-Windows-x64.exe` from
+   [Releases](https://github.com/ooberguts/oMLX-widget/releases/latest) and put it
+   in a folder of your own, such as `%LOCALAPPDATA%\Programs\oMLX Client`.
+   There is no installer.
+2. Run it. The program is not signed, so Windows SmartScreen shows "Windows
+   protected your PC": choose **More info**, then **Run anyway**. (If your PC has
+   Smart App Control turned on, it blocks unsigned programs with no such option.)
+3. On the Mac, open the **Network** tab, turn sharing on and press **Copy pairing
+   code**. Paste it into the client and press **Connect**.
+4. Pick a model and a Hermes profile, then press **Use as Hermes model**. The
+   profile's `config.yaml` is backed up first. Restart Hermes.
+
+**Find hosts** lists the Macs sharing on your network. Allow the program through
+Windows Firewall on private networks if asked.
+
+The client key is kept in Windows Credential Manager. Hermes needs a copy in its
+`config.yaml` (and the backups of it), as it does on a Mac.
+
+Hermes is found in `%LOCALAPPDATA%\hermes`, or in `HERMES_HOME` if you set it.
+For a Hermes inside WSL the client offers a config block to copy and paste
+rather than editing it.
+
+**Updates:** the client checks the latest release when it starts and once a day.
+Press **Update to ...** to install, or tick **Install updates automatically**.
+The download must match GitHub's published checksum. The program replaces itself
+and restarts; if the new version does not start, the old one is put back.
+
+To remove it, press **Forget host**, then delete the program and
+`%APPDATA%\oMLX Client`.
+
 ## Security
 
 - The pairing code carries a **client key**: it can use models but cannot open
@@ -103,10 +138,16 @@ zsh tests/engine.test.sh                               # offline
 OMLX_DMG=/path/to/oMLX.dmg zsh tests/engine.test.sh    # with a real engine
 ```
 
+The Windows client is in `windows/` (Rust). It builds and tests with
+`cargo test --locked` and `cargo build --release --locked` from that folder.
+With `OMLX_PYTHON` naming a Python that has PyYAML, its tests also run
+`hermes.py` and compare the two edits. Its version comes from `VERSION`.
+
 The app logic is in `Resources/engine.sh`, `omlxctl`, `settings.py` and
 `hermes.py`; the Swift in `Sources/` stays thin.
 
-To release, set `VERSION`, then push a matching tag such as `v2.0.0`. The release
+To release, set `VERSION`, then push a matching tag such as `v2.0.0`. The Mac and
+Windows downloads are published together, and only if both build. The Mac app
 is notarized when these repository secrets exist: `MACOS_CERT_P12` (base64),
 `MACOS_CERT_PASSWORD`, `DEVELOPER_ID`, `APPLE_ID`, `APPLE_TEAM_ID` and
 `APPLE_APP_PASSWORD`.

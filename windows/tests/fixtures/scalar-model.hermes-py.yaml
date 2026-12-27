@@ -1,0 +1,11 @@
+model:
+  provider: omlx
+  default: local
+providers:
+  omlx:
+    name: oMLX
+    base_url: http://Mac-mini.local:8000/v1
+    api_key: sk-test-0123:#'"x
+    api_mode: chat_completions
+    default_model: local
+keep: true

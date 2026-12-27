@@ -1,0 +1,15 @@
+defaults:
+  base_url: http://x/v1
+  timeout: 5
+model:
+  timeout: 5
+  default: local
+  provider: omlx
+  context_length: 65536
+providers:
+  omlx:
+    name: oMLX
+    base_url: http://Mac-mini.local:8000/v1
+    api_key: sk-test-0123:#'"x
+    api_mode: chat_completions
+    default_model: local

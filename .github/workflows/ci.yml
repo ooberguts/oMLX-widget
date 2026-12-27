@@ -24,3 +24,30 @@ jobs:
         run: |
           ./build.sh
           ./package.sh
+
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        working-directory: windows
+    env:
+      # lets the config tests run Resources/hermes.py and compare the results
+      OMLX_PYTHON: python
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install PyYAML for the comparison tests
+        run: python -m pip install --quiet pyyaml==6.0.3
+      - name: Unit tests
+        run: cargo test --locked
+      - name: Build
+        run: cargo build --release --locked
+      # so the client can be tried on a real PC before a release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: omlx-client-test-build
+          path: windows/target/release/omlx-client.exe
+          if-no-files-found: error
+          retention-days: 14
