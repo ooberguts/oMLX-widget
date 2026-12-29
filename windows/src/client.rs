@@ -108,19 +108,23 @@ pub fn base_url(p: &Pairing, via: Option<Ipv4Addr>) -> String {
 }
 
 /// Run `attempt` against the host by name, then at the address mDNS gives, then
-/// at the one remembered, moving on only while the host cannot be reached. Also
-/// returns the address that was needed, None if the name did.
+/// at the one remembered. It ends at the first that works or refuses the key: a
+/// VPN or DNS server may send `.local` names to some other machine, so an answer
+/// that makes no sense is no reason to stop. Also returns the address that was
+/// needed, None if the name did.
 pub fn by_any_route<T>(
     p: &Pairing,
     mdns: impl FnOnce() -> Option<Ipv4Addr>,
     remembered: Option<Ipv4Addr>,
     mut attempt: impl FnMut(&str) -> Result<T, Problem>,
 ) -> (Result<T, Problem>, Option<Ipv4Addr>) {
-    let unreached =
-        |r: &Result<T, Problem>| matches!(r, Err(e) if e.kind == ProblemKind::Unreachable);
-    let by_name = attempt(&base_url(p, None));
-    if !unreached(&by_name) {
-        return (by_name, None);
+    let settled = |r: &Result<T, Problem>| match r {
+        Ok(_) => true,
+        Err(e) => e.kind == ProblemKind::Rejected,
+    };
+    let mut failed = (attempt(&base_url(p, None)), None);
+    if settled(&failed.0) {
+        return failed;
     }
     let found = mdns();
     let mut tried = None;
@@ -130,11 +134,17 @@ pub fn by_any_route<T>(
         }
         tried = Some(ip);
         let result = attempt(&base_url(p, Some(ip)));
-        if !unreached(&result) {
+        if settled(&result) {
             return (result, Some(ip));
         }
+        // a host that answers something says more than one that does not
+        let silent =
+            |r: &Result<T, Problem>| matches!(r, Err(e) if e.kind == ProblemKind::Unreachable);
+        if silent(&failed.0) && !silent(&result) {
+            failed = (result, Some(ip));
+        }
     }
-    (by_name, None)
+    failed
 }
 
 fn system_ipv4(host: &str, port: u16) -> Option<IpAddr> {

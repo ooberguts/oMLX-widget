@@ -270,7 +270,8 @@ impl App {
             self.cancel_attempt();
             self.verify(p, None);
         } else if let Some((host, port)) = net::parse_address(&self.code) {
-            let port = port.unwrap_or(easy_pair::PORT);
+            // the Mac shows its models address, with that port
+            let port = port.filter(|p| *p != API_PORT).unwrap_or(easy_pair::PORT);
             self.connect_to(host.clone(), Some(host), Vec::new(), API_PORT, port);
         } else {
             self.failed = None;

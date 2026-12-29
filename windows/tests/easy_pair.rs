@@ -525,6 +525,26 @@ fn tries_the_name_then_mdns_then_the_remembered_address() {
 }
 
 #[test]
+fn a_stranger_answering_to_the_name_does_not_end_the_search() {
+    let p = Pairing::parse("omlx://Mac.local:8000#k").unwrap();
+    let (result, via) = client::by_any_route(
+        &p,
+        || None,
+        Some(ip("10.0.0.2")),
+        |base| {
+            if base.contains("10.0.0.2") {
+                return Ok(());
+            }
+            Err(Problem {
+                kind: ProblemKind::Error,
+                detail: "Unexpected reply".into(),
+            })
+        },
+    );
+    assert_eq!((result.is_ok(), via), (true, Some(ip("10.0.0.2"))));
+}
+
+#[test]
 fn details_name_what_was_tried() {
     let (open, closed) = (closed_port(), closed_port());
     let listener = TcpListener::bind(open).unwrap();
