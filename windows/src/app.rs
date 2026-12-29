@@ -492,7 +492,8 @@ impl App {
                         .filter(|m| m.loaded)
                         .map(|m| m.id.as_str())
                         .collect();
-                    hint(ui, &format!("Port {} · {} models", p.port, real.len()));
+                    let s = if real.len() == 1 { "" } else { "s" };
+                    hint(ui, &format!("Port {} · {} model{s}", p.port, real.len()));
                     if loaded.is_empty() {
                         hint(ui, "Nothing loaded right now.");
                     } else {

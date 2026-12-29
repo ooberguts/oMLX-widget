@@ -1,7 +1,12 @@
 # oMLX Widget
 
 A small macOS panel for running [oMLX](https://omlx.ai), the LLM server for
-Apple Silicon, and for sharing one Mac's models with your other Macs.
+Apple Silicon, and for sharing one Mac's models with your other Macs and Windows
+PCs.
+
+**[How to connect a computer, with screenshots](docs/connect.md)** ·
+**[Download for Windows](https://github.com/ooberguts/oMLX-widget/releases/latest/download/oMLX-Client-Windows-x64.exe)** ·
+**[Download for Mac](https://github.com/ooberguts/oMLX-widget/releases/latest/download/oMLX-Widget.dmg)**
 
 ## Install
 
