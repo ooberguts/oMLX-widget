@@ -1,0 +1,6 @@
+defaults: &d
+  base_url: http://x/v1
+  timeout: 5
+model:
+  <<: *d
+  default: a

@@ -7,12 +7,13 @@ on:
 permissions:
   contents: read
 
+# Mac and Windows ship in one release: each job hands its files to `publish`,
+# which runs only if both succeeded. The Mac updater and install.sh read
+# /releases/latest, so a release must never lack the Mac downloads.
 jobs:
-  release:
+  mac:
     runs-on: macos-15
     timeout-minutes: 60
-    permissions:
-      contents: write
     env:
       # All six secrets are optional. With them the release is notarized.
       MACOS_CERT_P12: ${{ secrets.MACOS_CERT_P12 }}
@@ -72,11 +73,69 @@ jobs:
             --apple-id "$APPLE_ID" --team-id "$APPLE_TEAM_ID" --password "$APPLE_APP_PASSWORD"
           xcrun stapler staple dist/oMLX-Widget.dmg
 
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mac
+          path: |
+            dist/oMLX-Widget.zip
+            dist/oMLX-Widget.dmg
+          if-no-files-found: error
+
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        working-directory: windows
+    env:
+      OMLX_PYTHON: python
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Check the tag matches VERSION
+        shell: bash
+        run: |
+          [[ "$GITHUB_REF_NAME" == "v$(tr -d '\r\n' < ../VERSION)" ]] ||
+            { echo "tag $GITHUB_REF_NAME does not match VERSION"; exit 1; }
+
+      - name: Install PyYAML for the comparison tests
+        run: python -m pip install --quiet pyyaml==6.0.3
+
+      - name: Test
+        run: cargo test --locked
+
+      - name: Build
+        run: cargo build --release --locked
+
+      - name: Name the download
+        shell: bash
+        run: cp target/release/omlx-client.exe oMLX-Client-Windows-x64.exe
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: windows/oMLX-Client-Windows-x64.exe
+          if-no-files-found: error
+
+  publish:
+    needs: [mac, windows]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
       - name: Publish the release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release create "$GITHUB_REF_NAME" \
-            dist/oMLX-Widget.zip dist/oMLX-Widget.dmg \
+            dist/oMLX-Widget.zip dist/oMLX-Widget.dmg dist/oMLX-Client-Windows-x64.exe \
             --repo "$GITHUB_REPOSITORY" --verify-tag \
             --title "oMLX Widget ${GITHUB_REF_NAME#v}" --generate-notes
