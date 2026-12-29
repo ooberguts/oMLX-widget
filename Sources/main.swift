@@ -978,7 +978,10 @@ final class Controller: NSObject, NSApplicationDelegate, WKScriptMessageHandler,
         guard role == "client" else { return }
         cancelClickPair()
         if let p = Pairing.parse(text) { return verify(p, address: nil) }
-        if !text.hasPrefix("omlx:"), let a = pairAddress(text) { return clickPair(a.host, port: a.port) }
+        if !text.hasPrefix("omlx:"), let a = pairAddress(text) {
+            // the host shows its models address, with that port
+            return clickPair(a.host, port: a.port == 8000 ? nil : a.port)
+        }
         call("window.onPaired", ["ok": false, "detail": "That isn't a pairing code or an address. A code starts with omlx:// — use Copy pairing code on the host."])
     }
 
