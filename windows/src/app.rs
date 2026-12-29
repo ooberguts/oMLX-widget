@@ -1,19 +1,22 @@
 //! The window. Everything that touches the network or the disk runs on another
 //! thread and reports back over a channel.
 
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, CornerRadius, RichText, Stroke};
 use omlx_client::client::{self, Model, Problem, ProblemKind};
 use omlx_client::discover::{self, Host};
+use omlx_client::easy_pair::{self, Failure, Hello, Paired};
 use omlx_client::hermes::{self, Profile, Target};
 use omlx_client::pairing::Pairing;
 use omlx_client::store::{secret, Settings};
-use omlx_client::{update, wsl, VERSION};
+use omlx_client::{net, report, update, wsl, VERSION};
 
 use crate::updater::{lock, Command, Status, Updater, FILE_WRITES};
 
@@ -30,16 +33,54 @@ const ACCENT: Color32 = Color32::from_rgb(0x5b, 0x9d, 0xff);
 
 const POLL: Duration = Duration::from_secs(6);
 const CONFIRM: Duration = Duration::from_secs(5);
+/// How long to look before saying nothing was found.
+const PATIENCE: Duration = Duration::from_secs(5);
+/// The models API port, where a typed address does not come with one.
+const API_PORT: u16 = 8000;
 
 enum Msg {
-    Paired(u64, Pairing, Result<Vec<Model>, Problem>),
-    Models(u64, Result<Vec<Model>, Problem>),
+    /// The model list, the address it needed, and the address to remember.
+    Paired(
+        u64,
+        Pairing,
+        Result<Vec<Model>, Problem>,
+        Option<Ipv4Addr>,
+        Option<Ipv4Addr>,
+    ),
+    Models(u64, Result<Vec<Model>, Problem>, Option<Ipv4Addr>),
     Tested(u64, String, Result<(), String>),
     Profiles(Vec<Profile>),
     Applied(u64, Result<hermes::Applied, String>),
     Wsl(u64, Vec<wsl::Install>, Option<IpAddr>),
-    Hosts(Vec<Host>),
-    HostsDone(Result<(), String>),
+    Hosts(u64, Result<Vec<Host>, String>),
+    Swept(u64, Ipv4Addr, Hello),
+    SweepDone(u64),
+    Number(u64, String),
+    Approved(u64, Result<Paired, Failure>),
+    Report(String),
+}
+
+/// A background search that stops when this is dropped.
+struct Search {
+    id: u64,
+    stop: Arc<AtomicBool>,
+    since: Instant,
+}
+
+impl Drop for Search {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+/// A click-to-connect attempt under way.
+struct Attempt {
+    id: u64,
+    subject: report::Subject,
+    label: String,
+    number: Option<String>,
+    cancel: Arc<AtomicBool>,
+    thread: JoinHandle<()>,
 }
 
 #[derive(Clone)]
@@ -89,9 +130,20 @@ pub struct App {
     code: String,
     connecting: bool,
     pair_note: Note,
+    next_id: u64,
+    browse: Option<Search>,
     hosts: Vec<Host>,
-    finding: bool,
     find_note: Note,
+    /// "Search harder", and what it has turned up.
+    sweep: Option<Search>,
+    sweeping: bool,
+    swept: Vec<Host>,
+    attempt: Option<Attempt>,
+    /// The failure on show, for "Copy details".
+    failed: Option<report::Subject>,
+    copy_note: Note,
+    /// The address needed to reach the host, None while its name works.
+    via: Option<Ipv4Addr>,
 
     testing: Option<Instant>,
     test_note: Note,
@@ -134,9 +186,17 @@ impl App {
             code: String::new(),
             connecting: false,
             pair_note: Note::default(),
+            next_id: 0,
+            browse: None,
             hosts: Vec::new(),
-            finding: false,
             find_note: Note::default(),
+            sweep: None,
+            sweeping: false,
+            swept: Vec::new(),
+            attempt: None,
+            failed: None,
+            copy_note: Note::default(),
+            via: None,
             testing: None,
             test_note: Note::default(),
             hermes_root: hermes::root(),
@@ -167,11 +227,21 @@ impl App {
     }
 
     fn spawn(&self, work: impl FnOnce() -> Msg + Send + 'static) {
+        self.spawn_many(move |send| send(work()));
+    }
+
+    /// Like `spawn`, for work that reports more than once.
+    fn spawn_many(
+        &self,
+        work: impl FnOnce(&(dyn Fn(Msg) + Sync)) + Send + 'static,
+    ) -> JoinHandle<()> {
         let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
         std::thread::spawn(move || {
-            let _ = tx.send(work());
-            ctx.request_repaint();
-        });
+            work(&move |msg| {
+                let _ = tx.send(msg);
+                ctx.request_repaint();
+            });
+        })
     }
 
     /// Start using `p`: forget what was known of any other host.
@@ -188,31 +258,147 @@ impl App {
         self.applying = false;
         self.apply_note.clear();
         self.host_ip = None;
+        self.via = None;
+        self.failed = None;
+        self.copy_note.clear();
         self.refresh_hermes();
     }
 
+    /// What is in the box: a pairing code, or an address to connect to.
     fn pair(&mut self) {
-        let Some(p) = Pairing::parse(&self.code) else {
+        if let Some(p) = Pairing::parse(&self.code) {
+            self.cancel_attempt();
+            self.verify(p, None);
+        } else if let Some((host, port)) = net::parse_address(&self.code) {
+            // the Mac shows its models address, with that port
+            let port = port.filter(|p| *p != API_PORT).unwrap_or(easy_pair::PORT);
+            self.connect_to(host.clone(), Some(host), Vec::new(), API_PORT, port);
+        } else {
+            self.failed = None;
             self.pair_note.set(
                 CRIT,
-                "That isn't a pairing code. It starts with omlx:// (use Copy pairing code on the host).",
+                "That isn't a pairing code or an address. A code starts with omlx:// (use Copy pairing code on the Mac).",
             );
+        }
+    }
+
+    /// Start click-to-connect. With no `addresses`, `name` is looked up.
+    fn connect_to(
+        &mut self,
+        label: String,
+        name: Option<String>,
+        addresses: Vec<Ipv4Addr>,
+        api_port: u16,
+        pair_port: u16,
+    ) {
+        self.cancel_attempt();
+        self.pair_note.clear();
+        self.copy_note.clear();
+        self.failed = None;
+        self.next_id += 1;
+        let id = self.next_id;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let subject = report::Subject {
+            problem: String::new(),
+            name: name.clone(),
+            addresses: addresses.clone(),
+            api_port,
+            pair_port,
+            found: self.rows().len(),
+        };
+        let stop = cancel.clone();
+        let thread = self.spawn_many(move |send| {
+            let mut addresses = addresses;
+            if addresses.is_empty() {
+                addresses = name.as_deref().map(net::resolve).unwrap_or_default();
+            }
+            let hosts: Vec<SocketAddr> = addresses
+                .into_iter()
+                .map(|ip| (ip, pair_port).into())
+                .collect();
+            let outcome = easy_pair::pair(
+                &hosts,
+                &easy_pair::computer_name(),
+                &stop,
+                Duration::from_secs(1),
+                |number| send(Msg::Number(id, number.to_string())),
+            );
+            send(Msg::Approved(id, outcome));
+        });
+        self.attempt = Some(Attempt {
+            id,
+            subject,
+            label,
+            number: None,
+            cancel,
+            thread,
+        });
+    }
+
+    fn cancel_attempt(&mut self) {
+        if let Some(a) = self.attempt.take() {
+            a.cancel.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn approved(&mut self, result: Result<Paired, Failure>) {
+        let Some(attempt) = self.attempt.take() else {
             return;
         };
+        match result {
+            Ok(paired) => {
+                let ip = match paired.address.ip() {
+                    IpAddr::V4(ip) => Some(ip),
+                    IpAddr::V6(_) => None,
+                };
+                self.verify(paired.pairing, ip);
+            }
+            Err(Failure::Cancelled) => {}
+            Err(failure) => {
+                let text = failure.text(&attempt.label);
+                self.failed = Some(report::Subject {
+                    problem: text.clone(),
+                    ..attempt.subject
+                });
+                self.pair_note.set(CRIT, text);
+            }
+        }
+    }
+
+    /// Check a pairing against its host, then remember it. `clicked` is the
+    /// address click-to-connect reached.
+    fn verify(&mut self, p: Pairing, clicked: Option<Ipv4Addr>) {
         self.connecting = true;
         self.generation += 1;
         self.polling = false;
+        self.failed = None;
         self.pair_note
             .set(DIM, format!("Connecting to {}...", p.host));
         let generation = self.generation;
+        let remembered = clicked.or_else(|| {
+            let s = lock(&self.settings);
+            s.address.filter(|_| s.origin == Some(p.origin()))
+        });
         self.spawn(move || {
-            let result = client::models(&p);
-            Msg::Paired(generation, p, result)
+            let (result, via) = client::models(&p, remembered);
+            let address = via.or(remembered).or_else(|| {
+                match result.is_ok().then(|| client::host_ipv4(&p)).flatten() {
+                    Some(IpAddr::V4(ip)) => Some(ip),
+                    _ => None,
+                }
+            });
+            Msg::Paired(generation, p, result, via, address)
         });
     }
 
     /// A rejected key is not saved; an unreachable host is, to retry later.
-    fn paired(&mut self, p: Pairing, result: Result<Vec<Model>, Problem>) {
+    fn paired(
+        &mut self,
+        p: Pairing,
+        result: Result<Vec<Model>, Problem>,
+        via: Option<Ipv4Addr>,
+        address: Option<Ipv4Addr>,
+    ) {
         self.connecting = false;
         if let Err(problem) = &result {
             if problem.kind == ProblemKind::Rejected {
@@ -225,12 +411,14 @@ impl App {
             secret::save(secret::TARGET, &p.key).and_then(|_| {
                 let mut s = lock(&self.settings);
                 s.origin = Some(p.origin());
+                s.address = address;
                 s.save()
             })
         };
         let host = p.host.clone();
         self.code.clear();
         self.connected_to(p);
+        self.via = via;
         let note = match &saved {
             Ok(()) => String::new(),
             Err(e) => {
@@ -243,12 +431,12 @@ impl App {
                     if saved.is_ok() { OK } else { WARN },
                     format!("Paired with {host}.{note}"),
                 );
-                self.got_models(Ok(models));
+                self.got_models(Ok(models), via);
             }
             Err(problem) => {
                 self.pair_note
                     .set(WARN, format!("Saved. {}{note}", problem.detail));
-                self.got_models(Err(problem));
+                self.got_models(Err(problem), via);
             }
         }
     }
@@ -263,14 +451,35 @@ impl App {
         self.polling = true;
         self.last_poll = Some(Instant::now());
         let generation = self.generation;
-        self.spawn(move || Msg::Models(generation, client::models(&p)));
+        let remembered = lock(&self.settings).address;
+        self.spawn(move || {
+            let (result, via) = client::models(&p, remembered);
+            Msg::Models(generation, result, via)
+        });
     }
 
-    fn got_models(&mut self, result: Result<Vec<Model>, Problem>) {
+    /// Keep the address that worked, for when nothing else finds the host.
+    fn remember(&mut self, ip: Ipv4Addr) {
+        let _writes = lock(&FILE_WRITES);
+        let mut s = lock(&self.settings);
+        if s.address != Some(ip) {
+            s.address = Some(ip);
+            // the next pairing or success saves it again if this fails
+            let _ = s.save();
+        }
+    }
+
+    fn got_models(&mut self, result: Result<Vec<Model>, Problem>, via: Option<Ipv4Addr>) {
         self.polling = false;
         self.last_poll = Some(Instant::now());
         match result {
             Ok(models) => {
+                self.via = via;
+                if let Some(ip) = via {
+                    self.remember(ip);
+                }
+                self.failed = None;
+                self.copy_note.clear();
                 self.models = models;
                 if !self.models.iter().any(|m| m.id == self.model) {
                     let pick = self
@@ -316,25 +525,94 @@ impl App {
         self.spawn(move || Msg::Profiles(root.map(|r| hermes::discover(&r)).unwrap_or_default()));
     }
 
-    fn find_hosts(&mut self) {
-        self.finding = true;
-        self.hosts.clear();
-        self.find_note
-            .set(DIM, "Looking for hosts on your network...");
-        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
-        self.spawn(move || {
-            Msg::HostsDone(discover::find(Duration::from_secs(8), |hosts| {
-                let _ = tx.send(Msg::Hosts(hosts));
-                ctx.request_repaint();
-            }))
+    /// Look for hosts for as long as the unpaired screen is up.
+    fn discovery(&mut self) {
+        if self.pairing.is_some() {
+            self.browse = None;
+            self.sweep = None;
+            self.sweeping = false;
+            self.hosts.clear();
+            self.swept.clear();
+            self.find_note.clear();
+        } else if self.browse.is_none() {
+            self.next_id += 1;
+            let (id, stop) = (self.next_id, Arc::new(AtomicBool::new(false)));
+            self.browse = Some(Search {
+                id,
+                stop: stop.clone(),
+                since: Instant::now(),
+            });
+            self.spawn_many(move |send| {
+                discover::browse(&stop, |hosts| send(Msg::Hosts(id, hosts)));
+            });
+        }
+    }
+
+    fn search_harder(&mut self) {
+        self.next_id += 1;
+        let (id, stop) = (self.next_id, Arc::new(AtomicBool::new(false)));
+        self.sweep = Some(Search {
+            id,
+            stop: stop.clone(),
+            since: Instant::now(),
         });
+        self.sweeping = true;
+        self.swept.clear();
+        self.spawn_many(move |send| {
+            let targets = net::sweep_targets(&net::adapters());
+            easy_pair::sweep(&targets, easy_pair::PORT, &stop, |ip, hello| {
+                send(Msg::Swept(id, ip, hello));
+            });
+            send(Msg::SweepDone(id));
+        });
+    }
+
+    /// Hosts from Bonjour, then those only the search found.
+    fn rows(&self) -> Vec<Host> {
+        let mut rows = self.hosts.clone();
+        for h in &self.swept {
+            if !rows
+                .iter()
+                .any(|r| h.addresses.iter().any(|a| r.addresses.contains(a)))
+            {
+                rows.push(h.clone());
+            }
+        }
+        rows
+    }
+
+    fn nothing_found(&self) -> bool {
+        self.rows().is_empty()
+            && self
+                .browse
+                .as_ref()
+                .is_some_and(|b| b.since.elapsed() >= PATIENCE)
+    }
+
+    fn copy_details(&mut self) {
+        let subject = self.failed.clone().unwrap_or_else(|| report::Subject {
+            problem: if self.sweep.is_some() {
+                "No Mac found, also after Search harder.".into()
+            } else {
+                "No Mac found.".into()
+            },
+            name: None,
+            addresses: Vec::new(),
+            api_port: API_PORT,
+            pair_port: easy_pair::PORT,
+            found: 0,
+        });
+        self.copy_note.set(DIM, "Gathering details...");
+        self.spawn(move || Msg::Report(report::build(&subject)));
     }
 
     fn receive(&mut self) {
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
-                Msg::Paired(g, p, result) if g == self.generation => self.paired(p, result),
-                Msg::Models(g, result) if g == self.generation => self.got_models(result),
+                Msg::Paired(g, p, result, via, address) if g == self.generation => {
+                    self.paired(p, result, via, address)
+                }
+                Msg::Models(g, result, via) if g == self.generation => self.got_models(result, via),
                 Msg::Tested(g, model, result) if g == self.generation => {
                     self.testing = None;
                     match result {
@@ -382,20 +660,40 @@ impl App {
                     self.wsl = installs;
                     self.host_ip = ip;
                 }
-                Msg::Hosts(hosts) => {
-                    self.hosts = hosts;
-                    self.find_note.clear();
-                }
-                Msg::HostsDone(result) => {
-                    self.finding = false;
-                    match result {
-                        Err(e) => self.find_note.set(CRIT, format!("Could not search the network: {e}")),
-                        Ok(()) if self.hosts.is_empty() => self.find_note.set(
-                            WARN,
-                            "No hosts found. Check that sharing is on and Windows Firewall allows this app on private networks. The pairing code works either way.",
-                        ),
-                        Ok(()) => self.find_note.clear(),
+                Msg::Hosts(id, found) if self.browse.as_ref().is_some_and(|b| b.id == id) => {
+                    match found {
+                        Ok(hosts) => {
+                            self.hosts = hosts;
+                            self.find_note.clear();
+                        }
+                        Err(e) => self
+                            .find_note
+                            .set(CRIT, format!("Could not search the network: {e}")),
                     }
+                }
+                Msg::Swept(id, ip, hello) if self.sweep.as_ref().is_some_and(|b| b.id == id) => {
+                    self.swept.push(Host {
+                        name: hello.name,
+                        hostname: String::new(),
+                        port: hello.port,
+                        addresses: vec![ip],
+                    });
+                }
+                Msg::SweepDone(id) if self.sweep.as_ref().is_some_and(|b| b.id == id) => {
+                    self.sweeping = false;
+                }
+                Msg::Number(id, number) => {
+                    if let Some(a) = self.attempt.as_mut().filter(|a| a.id == id) {
+                        a.number = Some(number);
+                    }
+                }
+                Msg::Approved(id, result) if self.attempt.as_ref().is_some_and(|a| a.id == id) => {
+                    self.approved(result)
+                }
+                Msg::Report(text) => {
+                    self.ctx.copy_text(text);
+                    self.copy_note
+                        .set(DIM, "Copied. Paste it to whoever is helping.");
                 }
                 _ => {} // answers for an earlier pairing
             }
@@ -424,11 +722,14 @@ impl App {
     }
 
     fn pairing_form(&mut self, ui: &mut egui::Ui) {
-        hint(ui, "On the Mac that runs the models: Network tab, turn sharing on, then Copy pairing code.");
+        hint(ui, "Type the Mac's address, or paste the pairing code from its Network tab (turn sharing on, then Copy pairing code).");
+        // an address is readable while typed; anything else may hold the key
+        let secret = !self.code.is_empty()
+            && net::parse_address(self.code.trim().trim_end_matches(':')).is_none();
         let field = ui.add(
             egui::TextEdit::singleline(&mut self.code)
-                .password(true)
-                .hint_text("omlx://...  pairing code")
+                .password(secret)
+                .hint_text("address or omlx://... code")
                 .desired_width(f32::INFINITY),
         );
         let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
@@ -442,34 +743,135 @@ impl App {
             }
         });
         self.pair_note.show(ui);
+        if self.failed.is_some() || self.nothing_found() {
+            self.details_link(ui);
+        }
+    }
+
+    fn details_link(&mut self, ui: &mut egui::Ui) {
+        if ui.link("Copy details").clicked() {
+            self.copy_details();
+        }
+        self.copy_note.show(ui);
+    }
+
+    fn attempt_card(&mut self, ui: &mut egui::Ui) {
+        let Some(a) = &self.attempt else {
+            return;
+        };
+        let (label, number) = (a.label.clone(), a.number.clone());
+        let mut cancel = false;
+        card(ui, &format!("Connecting to {label}"), |ui| {
+            match number {
+                Some(n) => {
+                    ui.vertical_centered(|ui| {
+                        ui.add_space(8.0);
+                        ui.label(
+                            RichText::new(easy_pair::spaced(&n))
+                                .size(52.0)
+                                .strong()
+                                .monospace(),
+                        );
+                        ui.add_space(8.0);
+                    });
+                    ui.add(
+                        egui::Label::new(
+                            "Check that your Mac shows this number, then press Allow there",
+                        )
+                        .wrap(),
+                    );
+                }
+                None => {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        hint(ui, "Contacting the Mac...");
+                    });
+                }
+            }
+            cancel = ui.button("Cancel").clicked();
+        });
+        if cancel {
+            self.cancel_attempt();
+        }
     }
 
     fn pairing_screen(&mut self, ui: &mut egui::Ui) {
-        card(ui, "Pair with a host", |ui| self.pairing_form(ui));
-        card(ui, "Hosts on your network", |ui| {
+        if self.attempt.is_some() {
+            self.attempt_card(ui);
+            return;
+        }
+        card(ui, "Macs on your network", |ui| self.hosts_list(ui));
+        card(ui, "Or connect by address or code", |ui| {
+            self.pairing_form(ui)
+        });
+    }
+
+    fn hosts_list(&mut self, ui: &mut egui::Ui) {
+        let rows = self.rows();
+        let patient = self
+            .browse
+            .as_ref()
+            .is_some_and(|b| b.since.elapsed() < PATIENCE);
+        let mut clicked = None;
+        for h in &rows {
+            let name = [h.name.as_str(), h.hostname.as_str(), "A Mac"]
+                .into_iter()
+                .find(|n| !n.is_empty())
+                .unwrap_or_default();
+            let address = h
+                .addresses
+                .first()
+                .map_or_else(|| h.hostname.clone(), Ipv4Addr::to_string);
+            egui::Sides::new().shrink_left().truncate().show(
+                ui,
+                |ui| {
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new(name).strong());
+                        hint(ui, &address);
+                    });
+                },
+                |ui| {
+                    if ui
+                        .add_enabled(!self.connecting, primary("Connect"))
+                        .clicked()
+                    {
+                        clicked = Some((name.to_string(), h.clone()));
+                    }
+                },
+            );
+        }
+        if rows.is_empty() {
+            if patient {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    hint(ui, "Looking for Macs that are sharing...");
+                });
+            } else {
+                ui.label("No Mac found yet.");
+                hint(ui, "Turn sharing on in oMLX Widget on the Mac. Check that both computers are on the same network, and that Windows marks this network as Private (Settings, Network & internet).");
+            }
+        }
+        self.find_note.show(ui);
+        if (rows.is_empty() && !patient) || self.sweep.is_some() {
             ui.horizontal(|ui| {
                 if ui
-                    .add_enabled(!self.finding, egui::Button::new("Find hosts"))
+                    .add_enabled(!self.sweeping, egui::Button::new("Search harder"))
                     .clicked()
                 {
-                    self.find_hosts();
+                    self.search_harder();
                 }
-                if self.finding {
+                if self.sweeping {
                     ui.spinner();
                 }
             });
-            for h in &self.hosts {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(&h.name);
-                    ui.label(RichText::new(&h.address).color(DIM));
-                });
+            if self.sweep.is_some() && !self.sweeping && self.swept.is_empty() {
+                hint(ui, "The search found nothing. Type the Mac's IP address below (on the Mac: System Settings, Network).");
             }
-            self.find_note.show(ui);
-            hint(
-                ui,
-                "Finding a host does not pair with it: you still need its pairing code.",
-            );
-        });
+        }
+        if let Some((label, h)) = clicked {
+            let name = (!h.hostname.is_empty()).then_some(h.hostname);
+            self.connect_to(label, name, h.addresses, h.port, easy_pair::PORT);
+        }
     }
 
     fn connected_screen(&mut self, ui: &mut egui::Ui) {
@@ -480,6 +882,8 @@ impl App {
         let rejected =
             matches!(&self.remote, Remote::Trouble(t) if t.kind == ProblemKind::Rejected);
 
+        self.attempt_card(ui);
+        let mut details = false;
         card(ui, "Host", |ui| {
             ui.label(RichText::new(&p.host).strong().size(16.0));
             match &self.remote {
@@ -494,6 +898,9 @@ impl App {
                         .collect();
                     let s = if real.len() == 1 { "" } else { "s" };
                     hint(ui, &format!("Port {} · {} model{s}", p.port, real.len()));
+                    if let Some(ip) = self.via {
+                        hint(ui, &format!("Using {ip}: this PC cannot reach the name."));
+                    }
                     if loaded.is_empty() {
                         hint(ui, "Nothing loaded right now.");
                     } else {
@@ -501,6 +908,7 @@ impl App {
                     }
                 }
                 Remote::Trouble(t) => {
+                    let unreachable = t.kind == ProblemKind::Unreachable;
                     let color = if t.kind == ProblemKind::Error {
                         WARN
                     } else {
@@ -514,6 +922,10 @@ impl App {
                         self.remote = Remote::Connecting;
                         self.poll();
                     }
+                    if unreachable {
+                        details = ui.link("Copy details").clicked();
+                        self.copy_note.show(ui);
+                    }
                 }
             }
             // the outcome of the pairing just made
@@ -521,6 +933,22 @@ impl App {
                 self.pair_note.show(ui);
             }
         });
+
+        if details {
+            let detail = match &self.remote {
+                Remote::Trouble(t) => t.detail.clone(),
+                _ => String::new(),
+            };
+            self.failed = Some(report::Subject {
+                problem: detail,
+                name: Some(p.host.clone()),
+                addresses: lock(&self.settings).address.into_iter().collect(),
+                api_port: p.port,
+                pair_port: easy_pair::PORT,
+                found: 0,
+            });
+            self.copy_details();
+        }
 
         if rejected {
             card(ui, "Pair again", |ui| self.pairing_form(ui));
@@ -565,8 +993,9 @@ impl App {
                     self.testing = Some(Instant::now());
                     self.test_note.clear();
                     let (p, model, g) = (p.clone(), self.model.clone(), self.generation);
+                    let via = self.via;
                     self.spawn(move || {
-                        let result = client::chat_test(&p, &model);
+                        let result = client::chat_test(&p, via, &model);
                         Msg::Tested(g, model, result)
                     });
                 }
@@ -696,7 +1125,8 @@ impl App {
         self.applying = true;
         self.apply_note.set(DIM, "Writing the profile...");
         let (model, context, g) = (self.model.clone(), self.selected_context(), self.generation);
-        let (origin, key) = (p.origin(), p.key.clone());
+        // Hermes looks names up as this app does, so give it what worked here
+        let (origin, key) = (client::base_url(p, self.via), p.key.clone());
         self.spawn(move || {
             let _writes = lock(&FILE_WRITES);
             let base_url = format!("{origin}/v1");
@@ -716,8 +1146,8 @@ impl App {
         }
         hint(ui, "This app does not edit a Hermes outside Windows. Merge this into its config.yaml, and delete any old base_url, api_key and api_mode lines in its model section.");
         // WSL cannot resolve .local names, so offer the address
-        let host = self
-            .host_ip
+        let address = self.via.map(IpAddr::V4).or(self.host_ip);
+        let host = address
             .map(|ip| ip.to_string())
             .unwrap_or_else(|| p.host.clone());
         let base_url = format!("http://{host}:{}/v1", p.port);
@@ -750,7 +1180,7 @@ impl App {
         if ui.button("Copy config (includes the key)").clicked() {
             ui.ctx().copy_text(hermes::config_block(target(&p.key)));
         }
-        if self.host_ip.is_some() {
+        if address.is_some() {
             hint(ui, "It uses the host's current IP address, because WSL cannot look up .local names. Copy it again if the address changes.");
         }
     }
@@ -762,6 +1192,7 @@ impl App {
             secret::delete(secret::TARGET).and_then(|_| {
                 let mut s = lock(&self.settings);
                 s.origin = None;
+                s.address = None;
                 s.save()
             })
         };
@@ -775,6 +1206,11 @@ impl App {
         self.polling = false;
         self.testing = None;
         self.applying = false;
+        self.connecting = false;
+        self.via = None;
+        self.failed = None;
+        self.copy_note.clear();
+        self.cancel_attempt();
         match result {
             Ok(()) => self
                 .pair_note
@@ -847,6 +1283,13 @@ impl App {
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.receive();
+        self.discovery();
+        if let Some(b) = &self.browse {
+            let left = PATIENCE.saturating_sub(b.since.elapsed());
+            if !left.is_zero() {
+                ctx.request_repaint_after(left);
+            }
+        }
         let rejected =
             matches!(&self.remote, Remote::Trouble(p) if p.kind == ProblemKind::Rejected);
         // a rejected key is not retried until the user acts
@@ -895,6 +1338,14 @@ impl eframe::App for App {
         }
         #[cfg(debug_assertions)]
         crate::app::screenshot::run(ui.ctx());
+    }
+
+    fn on_exit(&mut self) {
+        // so the Mac does not keep asking about a PC that has gone
+        if let Some(a) = self.attempt.take() {
+            a.cancel.store(true, Ordering::Relaxed);
+            let _ = a.thread.join();
+        }
     }
 
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
