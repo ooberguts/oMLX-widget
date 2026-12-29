@@ -2,7 +2,7 @@
 //! Only ever with the client key, never through a proxy, never following a
 //! redirect (which could carry the key somewhere else).
 
-use std::net::{IpAddr, ToSocketAddrs};
+use std::net::{IpAddr, Ipv4Addr, ToSocketAddrs};
 use std::time::Duration;
 
 use serde_json::{json, Value};
@@ -79,7 +79,11 @@ pub fn model_list(reply: &Value) -> Vec<Model> {
     out
 }
 
-fn agent(timeout: Duration) -> Agent {
+/// How long to wait for a name lookup, and then for a connection, before the
+/// next way of reaching the host is tried.
+const REACH: Duration = Duration::from_secs(3);
+
+pub(crate) fn agent(connect: Duration, total: Duration) -> Agent {
     Agent::config_builder()
         .proxy(None)
         .max_redirects(0)
@@ -87,23 +91,50 @@ fn agent(timeout: Duration) -> Agent {
         .http_status_as_error(false)
         // the host listens on IPv4; a .local name also resolves to IPv6
         .ip_family(IpFamily::Ipv4Only)
-        .timeout_connect(Some(Duration::from_secs(10)))
-        .timeout_global(Some(timeout))
+        .timeout_resolve(Some(connect))
+        .timeout_connect(Some(connect))
+        .timeout_global(Some(total))
         .user_agent(concat!("omlx-client/", env!("APP_VERSION")))
         .build()
         .into()
 }
 
-/// Where to send requests. Windows usually resolves `NAME.local` itself; when it
-/// does not, ask over mDNS and use the address.
-pub fn base_url(p: &Pairing) -> String {
-    // resolve_ipv4 only answers for `.local` names
-    if system_ipv4(&p.host, p.port).is_none() {
-        if let Some(ip) = crate::discover::resolve_ipv4(&p.host) {
-            return format!("http://{ip}:{}", p.port);
+/// Where to send requests: by name, or to the address that has been working.
+pub fn base_url(p: &Pairing, via: Option<Ipv4Addr>) -> String {
+    match via {
+        Some(ip) => format!("http://{ip}:{}", p.port),
+        None => p.origin(),
+    }
+}
+
+/// Run `attempt` against the host by name, then at the address mDNS gives, then
+/// at the one remembered, moving on only while the host cannot be reached. Also
+/// returns the address that was needed, None if the name did.
+pub fn by_any_route<T>(
+    p: &Pairing,
+    mdns: impl FnOnce() -> Option<Ipv4Addr>,
+    remembered: Option<Ipv4Addr>,
+    mut attempt: impl FnMut(&str) -> Result<T, Problem>,
+) -> (Result<T, Problem>, Option<Ipv4Addr>) {
+    let unreached =
+        |r: &Result<T, Problem>| matches!(r, Err(e) if e.kind == ProblemKind::Unreachable);
+    let by_name = attempt(&base_url(p, None));
+    if !unreached(&by_name) {
+        return (by_name, None);
+    }
+    let found = mdns();
+    let mut tried = None;
+    for ip in [found, remembered].into_iter().flatten() {
+        if tried == Some(ip) {
+            continue;
+        }
+        tried = Some(ip);
+        let result = attempt(&base_url(p, Some(ip)));
+        if !unreached(&result) {
+            return (result, Some(ip));
         }
     }
-    p.origin()
+    (by_name, None)
 }
 
 fn system_ipv4(host: &str, port: u16) -> Option<IpAddr> {
@@ -118,7 +149,10 @@ fn system_ipv4(host: &str, port: u16) -> Option<IpAddr> {
 pub fn host_ipv4(p: &Pairing) -> Option<IpAddr> {
     system_ipv4(&p.host, p.port)
         .filter(|ip| !ip.is_loopback())
-        .or_else(|| crate::discover::resolve_ipv4(&p.host).map(IpAddr::V4))
+        .or_else(|| {
+            let found = crate::discover::resolve(&p.host);
+            found.first().copied().map(IpAddr::V4)
+        })
 }
 
 fn unreachable(host: &str, error: &ureq::Error) -> Problem {
@@ -143,13 +177,21 @@ fn status_problem(host: &str, code: u16) -> Option<Problem> {
     Some(Problem { kind, detail })
 }
 
-/// GET /v1/models/status
-pub fn models(p: &Pairing) -> Result<Vec<Model>, Problem> {
-    models_at(&base_url(p), p)
+/// GET /v1/models/status, by any route. See [`by_any_route`].
+pub fn models(
+    p: &Pairing,
+    remembered: Option<Ipv4Addr>,
+) -> (Result<Vec<Model>, Problem>, Option<Ipv4Addr>) {
+    by_any_route(
+        p,
+        || crate::discover::resolve(&p.host).first().copied(),
+        remembered,
+        |base| models_at(base, p),
+    )
 }
 
 pub fn models_at(base: &str, p: &Pairing) -> Result<Vec<Model>, Problem> {
-    let mut reply = agent(Duration::from_secs(10))
+    let mut reply = agent(REACH, Duration::from_secs(10))
         .get(format!("{base}/v1/models/status"))
         .header("Authorization", format!("Bearer {}", p.key))
         .call()
@@ -176,8 +218,9 @@ pub fn models_at(base: &str, p: &Pairing) -> Result<Vec<Model>, Problem> {
 
 /// POST /v1/chat/completions. The limits are generous: a thinking model spends
 /// tokens before it answers, and a first request may have to load the model.
-pub fn chat_test(p: &Pairing, model: &str) -> Result<(), String> {
-    chat_test_at(&base_url(p), p, model, Duration::from_secs(300))
+pub fn chat_test(p: &Pairing, via: Option<Ipv4Addr>, model: &str) -> Result<(), String> {
+    // the route the model list just came by; a chat is not sent twice
+    chat_test_at(&base_url(p, via), p, model, Duration::from_secs(300))
 }
 
 pub fn chat_test_at(base: &str, p: &Pairing, model: &str, timeout: Duration) -> Result<(), String> {
@@ -186,17 +229,21 @@ pub fn chat_test_at(base: &str, p: &Pairing, model: &str, timeout: Duration) -> 
         "messages": [{"role": "user", "content": "Reply with: ok"}],
         "max_tokens": 900,
     });
-    let mut reply = agent(timeout)
+    let mut reply = agent(REACH, timeout)
         .post(format!("{base}/v1/chat/completions"))
         .header("Authorization", format!("Bearer {}", p.key))
         .header("Content-Type", "application/json")
         .send(body.to_string())
         .map_err(|e| match e {
-            ureq::Error::Timeout(_) => format!(
+            ureq::Error::Timeout(t)
+                if !matches!(t, ureq::Timeout::Resolve | ureq::Timeout::Connect) =>
+            {
+                format!(
                 "No answer from {} within {} seconds. The model may still be loading; try again.",
                 p.host,
                 timeout.as_secs()
-            ),
+            )
+            }
             e => unreachable(&p.host, &e).detail,
         })?;
     let code = reply.status().as_u16();
