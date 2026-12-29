@@ -1,0 +1,15 @@
+{
+  "name": "Test PC é",
+  "client_secret": "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA=",
+  "client_pub": "B6N8vBQgk8i3VdwbEOhstCY3StFqqFPtC9/AsrhtHHw=",
+  "client_nonce": "oaGhoaGhoaGhoaGhoaGhoaGhoaGhoaGhoaGhoaGhoaE=",
+  "host_secret": "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVpbXF1eX2A=",
+  "host_pub": "ZLEBsdC+WocEvQePmJUAH8A+jp+VIvGI3RKNmEbUhGY=",
+  "host_nonce": "srKysrKysrKysrKysrKysrKysrKysrKysrKysrKysrI=",
+  "commit": "J2rJhuG9/GFmSuM8XLQxGIcejzlue/lhIt7NTKE8wcQ=",
+  "transcript": "VxEE1P1JrtKtLpOxi1yOyzflcI117QHX7Up/lmqMyxg=",
+  "number": "166888",
+  "key": "tA3L/LXFw8v/SQNiJodoVRXPPbURDjMcCi0zOAxeU2Q=",
+  "plaintext": "{\"pairing\":\"omlx://Mac-mini.local:8000#test-key\"}",
+  "box": "7WKSuPG6AtKLWgeI1tfH8k1+h11CiG4zVuJkieLkm4IDd/qD9TOggGb8KkgACmKFBlUaLvfzYHHCo4kmh8S4NHE="
+}

@@ -36,6 +36,7 @@ jobs:
         run: |
           node --test tests/*.test.js
           zsh tests/engine.test.sh
+          zsh tests/pairing.test.sh
 
       - name: Import signing certificate
         if: env.MACOS_CERT_P12 != ''
