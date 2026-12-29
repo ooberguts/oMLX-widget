@@ -2,6 +2,7 @@
 //! Manager, everything else in `%APPDATA%\oMLX Client\settings.json`.
 
 use std::fs;
+use std::net::Ipv4Addr;
 use std::path::PathBuf;
 
 use serde_json::{json, Value};
@@ -10,6 +11,8 @@ use serde_json::{json, Value};
 pub struct Settings {
     /// `http://HOST:PORT` of the paired host.
     pub origin: Option<String>,
+    /// The host's IPv4 address that last worked, for when its name does not.
+    pub address: Option<Ipv4Addr>,
     pub auto_update: bool,
     /// An update that failed to start; not installed automatically again.
     pub failed_version: Option<String>,
@@ -32,6 +35,7 @@ impl Settings {
         let text = |k: &str| j[k].as_str().map(str::to_string);
         Settings {
             origin: text("origin"),
+            address: text("address").and_then(|a| a.parse().ok()),
             auto_update: j["auto_update"].as_bool().unwrap_or(false),
             failed_version: text("failed_version"),
         }
@@ -40,6 +44,7 @@ impl Settings {
     fn to_json(&self) -> String {
         json!({
             "origin": self.origin,
+            "address": self.address,
             "auto_update": self.auto_update,
             "failed_version": self.failed_version,
         })
@@ -182,12 +187,23 @@ mod tests {
     fn settings_round_trip() {
         let s = Settings {
             origin: Some("http://h:1".into()),
+            address: Some(Ipv4Addr::new(192, 168, 1, 5)),
             auto_update: true,
             failed_version: Some("9.0.0".into()),
         };
         assert_eq!(Settings::from_json(&s.to_json()), s);
         assert_eq!(Settings::from_json("not json"), Settings::default());
         assert!(!s.to_json().contains("key"));
+    }
+
+    #[test]
+    fn reads_settings_saved_without_an_address() {
+        let s = Settings::from_json(
+            r#"{"origin":"http://h.local:8000","auto_update":true,"failed_version":null}"#,
+        );
+        assert_eq!(s.origin.as_deref(), Some("http://h.local:8000"));
+        assert!(s.auto_update);
+        assert_eq!(s.address, None);
     }
 
     #[test]

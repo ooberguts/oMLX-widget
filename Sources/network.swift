@@ -295,14 +295,39 @@ func remoteModelList(_ json: [String: Any]) -> [[String: Any]] {
     return out
 }
 
+// ── Addresses that work ──
+/// Try each origin in turn, moving on only when nothing came back. `done` gets
+/// the reply and the origin that gave it, or the first failure.
+func remoteRequest(any origins: [String], key: String, _ path: String, first: RemoteReply? = nil,
+                   _ done: @escaping (RemoteReply, String) -> Void) {
+    remoteRequest(origins[0], key: key, path) { r in
+        let rest = Array(origins.dropFirst())
+        if r.failure == nil { return done(r, origins[0]) }
+        if rest.isEmpty { return done(first ?? r, origins[0]) }
+        remoteRequest(any: rest, key: key, path, first: first ?? r, done)
+    }
+}
+
 // ── Discovery ────────────────────────────────────────────────────────────────
 /// Finds hosts that omlxctl advertises over Bonjour as `_omlx._tcp`. This only
-/// helps the user see them; the key always comes from a pairing code.
+/// shows where they are; the key comes from a pairing code or click-to-connect.
 final class HostFinder: NSObject, NetServiceBrowserDelegate, NetServiceDelegate {
     private var browser: NetServiceBrowser?
     private var pending: [NetService] = []
-    private var found: [String: String] = [:]   // service name -> host:port
+    private var found: [String: (address: String, ip: String)] = [:]   // by service name
     var onChange: (([[String: String]]) -> Void)?
+
+    var hosts: [[String: String]] {
+        found.sorted { $0.key < $1.key }
+            .map { ["name": $0.key, "address": $0.value.address, "ip": $0.value.ip] }
+    }
+
+    /// The IPv4 address Bonjour gave for a host name.
+    func address(of host: String) -> String? {
+        found.values.first {
+            !$0.ip.isEmpty && $0.address.lowercased().hasPrefix(host.lowercased() + ":")
+        }?.ip
+    }
 
     func start() {
         stop()
@@ -334,11 +359,27 @@ final class HostFinder: NSObject, NetServiceBrowserDelegate, NetServiceDelegate 
     func netServiceDidResolveAddress(_ s: NetService) {
         guard var host = s.hostName, s.port > 0 else { return }
         if host.hasSuffix(".") { host.removeLast() }
-        found[s.name] = "\(host):\(s.port)"
+        found[s.name] = ("\(host):\(s.port)", ipv4(s.addresses ?? []))
         publish()
     }
 
+    /// A routable address if there is one; a self-assigned one otherwise.
+    private func ipv4(_ addresses: [Data]) -> String {
+        let all: [String] = addresses.compactMap { data in
+            var out = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+            let ok = data.withUnsafeBytes { raw -> Bool in
+                guard let a = raw.baseAddress?.assumingMemoryBound(to: sockaddr.self),
+                      a.pointee.sa_family == sa_family_t(AF_INET) else { return false }
+                return getnameinfo(a, socklen_t(data.count), &out, socklen_t(out.count),
+                                   nil, 0, NI_NUMERICHOST) == 0
+            }
+            return ok ? String(cString: out) : nil
+        }
+        let usable = all.filter { !$0.hasPrefix("127.") }
+        return usable.first { !$0.hasPrefix("169.254.") } ?? usable.first ?? ""
+    }
+
     private func publish() {
-        onChange?(found.sorted { $0.key < $1.key }.map { ["name": $0.key, "address": $0.value] })
+        onChange?(hosts)
     }
 }

@@ -223,6 +223,7 @@
            overflow-wrap:anywhere;user-select:text;-webkit-user-select:text}
   .msg{overflow-wrap:anywhere}
   .hint.bad{color:var(--crit)}
+  .pairnum{font-size:30px;font-weight:700;letter-spacing:2px;text-align:center;margin-top:8px;font-variant-numeric:tabular-nums}
   .switches{display:flex;flex-wrap:wrap;gap:6px 14px;margin-top:7px;padding-top:7px;border-top:1px solid #ffffff0a}
   .switches .tog{font-size:10px;color:var(--dim)}
   .switches .tog.off{opacity:.5;cursor:default}
@@ -518,11 +519,13 @@
       <div id="nShareInfo" style="display:none">
         <div class="kv"><div class="kvk">Address</div><div class="kvv" id="nUrl"></div>
           <button class="mini cp" data-copy="nUrl">Copy</button></div>
+        <div class="hint" id="nHowTo">On the other computer, open oMLX, click this Mac, then press <b>Allow</b> here.</div>
+        <div class="hint bad" id="nListenErr" style="display:none"></div>
         <div class="field" style="margin-top:7px">
-          <button class="mini go" id="nPairCopy" style="flex:1">Copy pairing code</button>
+          <button class="mini" id="nPairCopy" style="flex:1">Copy pairing code</button>
           <button class="mini" id="nNewKey">Reset client key</button></div>
-        <div class="hint">Paste the code into oMLX Widget on the other Mac. It carries a client key that can
-          use models but cannot change anything here. Resetting it disconnects every paired Mac.</div>
+        <div class="hint">Or paste the code into oMLX on the other computer. A paired computer can
+          use models but cannot change anything here. Resetting the key disconnects all of them.</div>
       </div>
       <div class="errtext" id="nShareErr" style="display:none"></div>
       <div class="hint">Traffic is plain HTTP, not encrypted: only share on a network you trust.
@@ -533,9 +536,15 @@
       <div class="sechd" style="padding:0 0 5px"><div class="lbl">Pair with a host</div><div class="sp"></div>
         <button class="mini" id="nFind">Find hosts</button></div>
       <div id="nHosts" class="col" style="gap:6px"></div>
-      <div class="hint">On the host: Network tab, turn sharing on, then <b>Copy pairing code</b>.</div>
+      <div id="nClick" style="display:none">
+        <div class="pairnum" id="nNumber"></div>
+        <div class="hint msg" id="nClickMsg"></div>
+        <div class="field" style="margin-top:7px"><button class="mini" id="nCancel" style="flex:1">Cancel</button></div>
+      </div>
+      <div class="hint">Turn sharing on at the other Mac, click <b>Connect</b>, then press <b>Allow</b> there.
+        Not listed? Type its address, or paste its pairing code.</div>
       <div class="field" style="margin-top:7px">
-        <input type="password" id="nCode" placeholder="omlx://…  pairing code" autocomplete="off" spellcheck="false">
+        <input type="password" id="nCode" placeholder="address or omlx:// code" autocomplete="off" spellcheck="false">
         <button class="mini" id="nConnect">Connect</button></div>
       <div class="hint msg" id="nPairMsg"></div>
       <div class="hint msg" id="nStatus"></div>
@@ -1783,7 +1792,13 @@ function paintShare() {
   $('nNewKey').disabled = !!s.working;
   $('nShareErr').style.display = s.error ? '' : 'none';
   $('nShareErr').textContent = s.error || '';
+  $('nHowTo').style.display = listenError ? 'none' : '';
+  $('nListenErr').style.display = listenError ? '' : 'none';
+  $('nListenErr').textContent = listenError
+    ? `Click to connect is not available (${listenError}). The pairing code still works.` : '';
 }
+let listenError = '';
+window.onListener = r => { listenError = r.error; paintShare(); };
 let shareError = '';   // why the last change failed, kept across the re-check
 window.onShare = s => {
   if (s.working) {
@@ -1883,21 +1898,44 @@ function paintHosts() {
     $('nHosts').innerHTML = emptyRow('looking for hosts on your network…');
     return;
   }
-  const mine = ((remoteInfo && remoteInfo.origin) || '').replace('http://', '').toLowerCase();
+  const r = remoteInfo || {};
+  const mine = (r.origin || '').replace('http://', '').toLowerCase();
+  const paired = h => r.state === 'ok' &&
+    (h.address.toLowerCase() === mine || (!!h.ip && h.ip === r.address));
   $('nHosts').innerHTML = hostList.map(h => `<div class="row"><div class="sdot on"></div>
     <div class="rmeta"><div class="rname">${esc(h.name)}</div><div class="rsub">${esc(h.address)}</div></div>
-    ${h.address.toLowerCase() === mine ? '<div class="pill">paired</div>' : ''}</div>`).join('');
+    ${paired(h) ? '<div class="pill">paired</div>'
+                : `<button class="mini" data-connect="${esc(h.name)}">Connect</button>`}</div>`).join('');
 }
+$('nHosts').onclick = e => {
+  const b = e.target.closest('[data-connect]');
+  if (b) send('clickPair', b.dataset.connect);
+};
+window.onClickPair = s => {
+  const waiting = s.state === 'connecting' || s.state === 'number';
+  $('nClick').style.display = waiting ? '' : 'none';
+  $('nNumber').textContent = s.number || '';
+  if (waiting) $('nPairMsg').textContent = '';
+  $('nClickMsg').textContent = s.state === 'number' ? 'Check that the Mac shows this number, then press Allow there.'
+    : s.state === 'connecting' ? `contacting ${s.host}…` : '';
+  if (s.state === 'failed') $('nPairMsg').innerHTML = `<span class="bad">${esc(s.detail)}</span>`;
+};
+$('nCancel').onclick = () => send('cancelPair');
 window.onHosts = hosts => { hostList = hosts; paintHosts(); };
 $('nFind').onclick = () => send('findHosts');
 
 function doPair() {
   const code = $('nCode').value.trim();
-  if (!code) return toast('paste the pairing code from the host');
+  if (!code) return toast('type the host’s address or paste its pairing code');
   $('nPairMsg').textContent = 'connecting…';
   send('pair', code);
 }
 $('nConnect').onclick = doPair;
+// an address is typed by eye; a code carries a key and stays hidden
+$('nCode').oninput = () => {
+  const v = $('nCode').value;
+  $('nCode').type = 'omlx:'.startsWith(v.slice(0, 5)) ? 'password' : 'text';
+};
 $('nCode').onkeydown = e => { if (e.key === 'Enter') doPair(); };
 window.onPaired = r => {
   if (r.ok || /^Saved\./.test(r.detail)) $('nCode').value = '';

@@ -20,6 +20,8 @@ jobs:
         run: node --test tests/*.test.js
       - name: Engine script tests
         run: zsh tests/engine.test.sh
+      - name: Pairing tests
+        run: zsh tests/pairing.test.sh
       - name: Build and package
         run: |
           ./build.sh

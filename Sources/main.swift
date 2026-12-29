@@ -420,6 +420,68 @@ final class StatStore {
     }
 }
 
+// ── Allow prompt ─────────────────────────────────────────────────────────────
+/// Non-modal, so the run loop keeps answering the computer that is waiting.
+final class PairPanel: NSObject {
+    private var panel: NSPanel?
+    private var id = ""
+    private var answer: ((String, Bool) -> Void)?
+
+    func show(_ p: PairPrompt, _ answer: @escaping (String, Bool) -> Void) {
+        close()
+        id = p.id
+        self.answer = answer
+
+        func label(_ text: String, _ font: NSFont) -> NSTextField {
+            let l = NSTextField(wrappingLabelWithString: text)
+            l.font = font
+            l.alignment = .center
+            l.isSelectable = false
+            l.widthAnchor.constraint(equalToConstant: 280).isActive = true
+            return l
+        }
+        let deny = NSButton(title: "Don't Allow", target: self, action: #selector(denied))
+        deny.keyEquivalent = "\u{1b}"
+        // no key equivalent: Return must never allow
+        let allow = NSButton(title: "Allow", target: self, action: #selector(allowed))
+        let buttons = NSStackView(views: [deny, allow])
+        buttons.spacing = 12
+        let stack = NSStackView(views: [
+            label("\(p.name) wants to use this Mac's models", .boldSystemFont(ofSize: 13)),
+            label(PairCrypto.spaced(p.number), .monospacedDigitSystemFont(ofSize: 34, weight: .bold)),
+            label("Allow only if \(p.name) shows the same number.", .systemFont(ofSize: 11)),
+            buttons,
+        ])
+        stack.orientation = .vertical
+        stack.spacing = 12
+        stack.edgeInsets = NSEdgeInsets(top: 16, left: 20, bottom: 16, right: 20)
+
+        let w = NSPanel(contentRect: .zero, styleMask: [.titled], backing: .buffered, defer: false)
+        w.title = "oMLX Widget"
+        w.isReleasedWhenClosed = false
+        w.hidesOnDeactivate = false
+        w.level = .floating
+        w.contentView = stack
+        w.setContentSize(stack.fittingSize)
+        w.initialFirstResponder = deny
+        w.center()
+        panel = w
+        NSApp.activate(ignoringOtherApps: true)
+        w.makeKeyAndOrderFront(nil)
+        w.orderFrontRegardless()
+        NSApp.requestUserAttention(.criticalRequest)
+    }
+
+    func close() {
+        panel?.orderOut(nil)
+        panel = nil
+        answer = nil
+    }
+
+    @objc private func allowed() { answer?(id, true) }
+    @objc private func denied() { answer?(id, false) }
+}
+
 // ── App ──────────────────────────────────────────────────────────────────────
 /// Why a paired host could not be used, in words for the page.
 struct RemoteProblem {
@@ -447,6 +509,11 @@ final class Controller: NSObject, NSApplicationDelegate, WKScriptMessageHandler,
     var firstInstall = false        // the install screen owns the window
     var installError: String?
     var pairingCode: String?        // never sent to the page
+    let pairHost = PairHost()
+    var pairRelay: PairRelay?
+    var pairTimer: Timer?
+    let pairPanel = PairPanel()
+    var pairListenerError = ""
     var release: Updater.Release?
 
     // client role
@@ -456,6 +523,10 @@ final class Controller: NSObject, NSApplicationDelegate, WKScriptMessageHandler,
     var remoteBusy = false
     var remoteRejected = false      // stop polling until the user acts
     var remoteGeneration = 0        // drops answers from an earlier pairing
+    var activeOrigin: String?       // the address that last answered
+    var pairClient: PairClient?
+    var clickState: [String: Any] = ["state": "idle"]
+    var clickGeneration = 0
 
     var role: String? {
         get {
@@ -467,6 +538,11 @@ final class Controller: NSObject, NSApplicationDelegate, WKScriptMessageHandler,
     var remoteOrigin: String? {
         get { UserDefaults.standard.string(forKey: "remoteOrigin") }
         set { UserDefaults.standard.set(newValue, forKey: "remoteOrigin") }
+    }
+    /// The IPv4 address that last worked, for when the name does not.
+    var remoteAddress: String? {
+        get { UserDefaults.standard.string(forKey: "remoteAddress") }
+        set { UserDefaults.standard.set(newValue, forKey: "remoteAddress") }
     }
     var remoteName: String {
         remoteOrigin.flatMap { URL(string: $0)?.host } ?? ""
@@ -537,6 +613,7 @@ final class Controller: NSObject, NSApplicationDelegate, WKScriptMessageHandler,
 
     func webView(_ w: WKWebView, didFinish nav: WKNavigation!) {
         ready = true
+        finder.onChange = { [weak self] hosts in self?.call("window.onHosts", hosts) }
         sendState()
         call("window.onVersion", ["version": Updater.version])
         enterRole()
@@ -567,8 +644,10 @@ final class Controller: NSObject, NSApplicationDelegate, WKScriptMessageHandler,
     func enterRole() {
         if role == "host" && hasEngine && !installing {
             DispatchQueue.main.asyncAfter(deadline: .now() + 3) { self.checkEngine() }
+            share("status")     // starts click-to-connect if sharing is on
         }
         if role == "client" {
+            finder.start()
             sendRemote()
             loadRemoteKey()
         }
@@ -581,6 +660,9 @@ final class Controller: NSObject, NSApplicationDelegate, WKScriptMessageHandler,
         installError = nil
         firstInstall = false
         pairingCode = nil
+        stopPairing()
+        cancelClickPair()
+        activeOrigin = nil
         finder.stop()
         remoteGeneration += 1
         remoteBusy = false
@@ -619,6 +701,7 @@ final class Controller: NSObject, NSApplicationDelegate, WKScriptMessageHandler,
             }
             self.sendState()
             if self.hasEngine { self.checkEngine() }
+            self.share("status")
             self.tick()
         })
     }
@@ -665,6 +748,7 @@ final class Controller: NSObject, NSApplicationDelegate, WKScriptMessageHandler,
         if changes {
             guard !engineBusy else { return toast("oMLX is busy, try again shortly") }
             engineBusy = true
+            stopPairing()       // a pending request was for the old setting or key
             sendState()
             call("window.onShare", ["working": true])
         }
@@ -673,6 +757,7 @@ final class Controller: NSObject, NSApplicationDelegate, WKScriptMessageHandler,
                 self.engineBusy = false
                 self.sendState()
             }
+            guard self.role == "host" else { return }
             let ok = r["ok"] as? Bool == true
             var out: [String: Any] = ["working": false, "ok": ok]
             if ok {
@@ -681,12 +766,65 @@ final class Controller: NSObject, NSApplicationDelegate, WKScriptMessageHandler,
                 out["enabled"] = enabled
                 out["url"] = (r["url"] as? String) ?? ""
                 out["canPair"] = self.pairingCode != nil
+                // not from a status check that overtook a change still running
+                if changes || !self.engineBusy { self.updatePairing() }
                 if op == "newkey" { self.toast("client key reset — pair your other Macs again") }
             } else {
                 out["error"] = (r["error"] as? String) ?? "could not change sharing"
             }
             self.call("window.onShare", out)
         }
+    }
+
+    // ── click-to-connect, host side ──
+    /// Listen while this Mac is sharing, and only then.
+    func updatePairing() {
+        guard role == "host", let code = pairingCode, let p = Pairing.parse(code) else { return stopPairing() }
+        pairHost.hostName = Host.current().localizedName ?? p.host
+        pairHost.port = p.port
+        if pairRelay == nil {
+            guard let script = Bundle.main.url(forResource: "pair_relay", withExtension: "py") else {
+                return pairListener("part of the app is missing")
+            }
+            let relay = PairRelay(python: { pairRelayPython(root: kRoot) }, script: script.path) {
+                [weak self] path, body, ip in
+                self?.pairHost.handle(path, body, ip: ip) ?? (503, [:])
+            }
+            relay.onState = { [weak self] why in self?.pairListener(why ?? "") }
+            pairHost.onPrompt = { [weak self] prompt in
+                self?.pairPanel.show(prompt) { id, allow in self?.answerPairing(id, allow) }
+            }
+            pairHost.onDismiss = { [weak self] in self?.pairPanel.close() }
+            pairRelay = relay
+            relay.start()
+            pairTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+                self?.pairHost.tick()
+            }
+        }
+        pairListener(pairListenerError)
+    }
+
+    func answerPairing(_ id: String, _ allow: Bool) {
+        if allow, let code = pairingCode {
+            if !pairHost.approve(id, pairing: code) { toast("that request is no longer waiting") }
+        } else {
+            pairHost.deny(id)
+        }
+    }
+
+    func pairListener(_ error: String) {
+        pairListenerError = error
+        call("window.onListener", ["error": error])
+    }
+
+    func stopPairing() {
+        pairTimer?.invalidate()
+        pairTimer = nil
+        pairRelay?.stop()
+        pairRelay = nil
+        pairHost.reset()
+        pairPanel.close()
+        pairListener("")
     }
 
     /// Put a secret on the clipboard, marked so clipboard managers skip it.
@@ -741,7 +879,25 @@ final class Controller: NSObject, NSApplicationDelegate, WKScriptMessageHandler,
         out["host"] = remoteName
         out["origin"] = remoteOrigin ?? ""
         out["models"] = remoteModelRows
+        out["address"] = remoteAddress ?? ""
         call("window.onRemote", out)
+    }
+
+    /// Where to try a host, in order: its name, the address Bonjour gives for it,
+    /// then one that worked before.
+    func origins(_ host: String, _ port: Int, known: String?) -> [String] {
+        var out: [String] = []
+        for h in [host, finder.address(of: host), known].compactMap({ $0 }) {
+            let origin = "http://\(h):\(port)"
+            if !out.contains(origin) { out.append(origin) }
+        }
+        return out
+    }
+
+    /// Remember the address behind `origin` if it was used by number.
+    func remember(_ origin: String) {
+        activeOrigin = origin
+        if let h = URL(string: origin)?.host, isIPv4(h) { remoteAddress = h }
     }
 
     /// Off the main thread: the Keychain may put up a permission prompt.
@@ -773,7 +929,7 @@ final class Controller: NSObject, NSApplicationDelegate, WKScriptMessageHandler,
             return RemoteProblem(state: "unreachable", detail: "Can't reach \(host). Check that it is awake, on the same network and sharing is on. (\(f))")
         }
         if r.code == 401 || r.code == 403 {
-            return RemoteProblem(state: "rejected", detail: "\(host) rejected the key. It may have been reset: copy a new pairing code on that Mac and paste it here.")
+            return RemoteProblem(state: "rejected", detail: "\(host) rejected the key. It may have been reset: click Connect next to it again, or paste a new pairing code.")
         }
         if r.code == 503 { return RemoteProblem(state: "error", detail: "\(host) is still starting up.") }
         if r.code != 200 || r.json?["models"] == nil {
@@ -788,8 +944,11 @@ final class Controller: NSObject, NSApplicationDelegate, WKScriptMessageHandler,
         remoteBusy = true
         let generation = remoteGeneration
         let host = remoteName
-        remoteRequest(origin, key: key, "/v1/models/status") { r in
+        let port = URL(string: origin)?.port ?? 8000
+        remoteRequest(any: origins(host, port, known: remoteAddress), key: key,
+                      "/v1/models/status") { r, used in
             guard generation == self.remoteGeneration else { return }
+            if r.code == 200 { self.remember(used) }
             if let problem = self.remoteProblem(r, host: host) {
                 self.remoteBusy = false
                 self.remoteRejected = problem.state == "rejected"
@@ -799,7 +958,7 @@ final class Controller: NSObject, NSApplicationDelegate, WKScriptMessageHandler,
                 return
             }
             self.remoteModelRows = remoteModelList(r.json ?? [:])
-            remoteRequest(origin, key: key, "/api/status") { s in
+            remoteRequest(used, key: key, "/api/status") { s in
                 guard generation == self.remoteGeneration else { return }
                 self.remoteBusy = false
                 var state: [String: Any] = ["state": "ok"]
@@ -814,19 +973,29 @@ final class Controller: NSObject, NSApplicationDelegate, WKScriptMessageHandler,
         }
     }
 
-    /// Verify a pairing code, then remember it. A rejected key is not saved.
-    func pair(_ code: String) {
+    /// What was typed or pasted: a pairing code, or the host's bare address.
+    func pair(_ text: String) {
+        guard role == "client" else { return }
+        cancelClickPair()
+        if let p = Pairing.parse(text) { return verify(p, address: nil) }
+        if !text.hasPrefix("omlx:"), let a = pairAddress(text) {
+            // the host shows its models address, with that port
+            return clickPair(a.host, port: a.port == 8000 ? nil : a.port)
+        }
+        call("window.onPaired", ["ok": false, "detail": "That isn't a pairing code or an address. A code starts with omlx:// — use Copy pairing code on the host."])
+    }
+
+    /// Verify a pairing string, then remember it. A rejected key is not saved.
+    /// `address` is the IPv4 address click-to-connect just used.
+    func verify(_ p: Pairing, address: String?) {
         func result(_ ok: Bool, _ detail: String) {
             call("window.onPaired", ["ok": ok, "detail": detail])
-        }
-        guard role == "client" else { return }
-        guard let p = Pairing.parse(code) else {
-            return result(false, "That isn't a pairing code. It starts with omlx:// — use Copy pairing code on the host.")
         }
         remoteGeneration += 1
         let generation = remoteGeneration
         remoteBusy = true
-        remoteRequest(p.origin, key: p.key, "/v1/models/status") { r in
+        remoteRequest(any: origins(p.host, p.port, known: address), key: p.key,
+                      "/v1/models/status") { r, used in
             guard generation == self.remoteGeneration else { return }
             self.remoteBusy = false
             let problem = self.remoteProblem(r, host: p.host)
@@ -834,6 +1003,9 @@ final class Controller: NSObject, NSApplicationDelegate, WKScriptMessageHandler,
                 return result(false, bad.detail)
             }
             self.remoteOrigin = p.origin
+            self.remoteAddress = address
+            self.activeOrigin = nil
+            if r.code == 200 { self.remember(used) }
             self.remoteKey = p.key
             self.remoteRejected = false
             let saved = Keychain.save(p.key)
@@ -849,11 +1021,62 @@ final class Controller: NSObject, NSApplicationDelegate, WKScriptMessageHandler,
         }
     }
 
+    // ── click-to-connect, client side ──
+    func clickStatus(_ state: [String: Any]) {
+        clickState = state
+        call("window.onClickPair", state)
+    }
+
+    func cancelClickPair() {
+        clickGeneration += 1
+        pairClient?.cancel()
+        pairClient = nil
+        clickStatus(["state": "idle"])
+    }
+
+    /// `host` is an IPv4 address or a name; `port` is the pairing listener's.
+    func clickPair(_ host: String, port: Int?) {
+        guard role == "client" else { return }
+        cancelClickPair()
+        let generation = clickGeneration
+        clickStatus(["state": "connecting", "host": host])
+        DispatchQueue.global().async {
+            let ip = pairResolve(host)
+            DispatchQueue.main.async {
+                guard generation == self.clickGeneration else { return }
+                guard let ip = ip else {
+                    return self.clickStatus(["state": "failed", "detail": "Can't find \(host) on this network."])
+                }
+                let client = PairClient(name: Host.current().localizedName ?? "A Mac",
+                                        send: pairHTTP(host: ip, port: port ?? kPairPort))
+                self.pairClient = client
+                client.start(onNumber: { number in
+                    self.clickStatus(["state": "number", "host": host, "number": PairCrypto.spaced(number)])
+                }, onDone: { outcome in
+                    self.pairClient = nil
+                    switch outcome {
+                    case .failed(let why):
+                        self.clickStatus(["state": "failed", "detail": why])
+                    case .paired(let code):
+                        self.clickStatus(["state": "idle"])
+                        guard let p = Pairing.parse(code) else {
+                            return self.clickStatus(["state": "failed", "detail": "That Mac sent an unusable pairing code."])
+                        }
+                        self.verify(p, address: ip)
+                    }
+                })
+            }
+        }
+    }
+
     func forgetRemote() {
         remoteGeneration += 1
         remoteBusy = false
         remoteRejected = false
+        cancelClickPair()
         remoteOrigin = nil
+        remoteAddress = nil
+        activeOrigin = nil
         remoteKey = nil
         remoteModelRows = []
         remoteState = ["state": "unpaired"]
@@ -862,7 +1085,7 @@ final class Controller: NSObject, NSApplicationDelegate, WKScriptMessageHandler,
     }
 
     func testRemote(_ model: String) {
-        guard let origin = remoteOrigin, let key = remoteKey, !model.isEmpty else {
+        guard let origin = activeOrigin ?? remoteOrigin, let key = remoteKey, !model.isEmpty else {
             return toast("pair with a host and pick a model first")
         }
         let body: [String: Any] = [
@@ -888,7 +1111,8 @@ final class Controller: NSObject, NSApplicationDelegate, WKScriptMessageHandler,
     }
 
     func applyRemote(model: String, home: String) {
-        guard let origin = remoteOrigin, let key = remoteKey else { return toast("pair with a host first") }
+        // the address that answers: Hermes has no fallback of its own
+        guard let origin = activeOrigin ?? remoteOrigin, let key = remoteKey else { return toast("pair with a host first") }
         guard !model.isEmpty, !home.isEmpty else { return toast("pick a model and a Hermes profile") }
         let row = remoteModelRows.first(where: { ($0["id"] as? String) == model })
         let ctx = (row?["ctx"] as? Int) ?? 0
@@ -1156,10 +1380,17 @@ final class Controller: NSObject, NSApplicationDelegate, WKScriptMessageHandler,
 
         // ── client ──
         case "findHosts":
-            finder.onChange = { [weak self] hosts in self?.call("window.onHosts", hosts) }
             finder.start()
         case "pair":
             pair(arg)
+        case "clickPair":
+            guard let h = finder.hosts.first(where: { $0["name"] == arg }) else { return }
+            // the address, not the name: not every computer can resolve .local
+            let ip = h["ip"] ?? ""
+            let name = (h["address"] ?? "").split(separator: ":").first.map { String($0) } ?? ""
+            clickPair(ip.isEmpty ? name : ip, port: nil)
+        case "cancelPair":
+            cancelClickPair()
         case "forgetHost":
             forgetRemote()
         case "retryHost":
@@ -1167,6 +1398,7 @@ final class Controller: NSObject, NSApplicationDelegate, WKScriptMessageHandler,
             if remoteKey == nil { loadRemoteKey() } else { pollRemote() }
         case "remoteState":
             sendRemote()
+            call("window.onClickPair", clickState)
         case "remoteTest":
             testRemote(arg)
         case "remoteApply":
@@ -1373,7 +1605,11 @@ final class Controller: NSObject, NSApplicationDelegate, WKScriptMessageHandler,
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ a: NSApplication) -> Bool { true }
-    func applicationWillTerminate(_ n: Notification) { store.flush() }
+    func applicationWillTerminate(_ n: Notification) {
+        store.flush()
+        stopPairing()
+        pairClient?.cancel()
+    }
 }
 
 // `OMLXWidget --dump-limits` prints what the Limits tab would receive and exits,

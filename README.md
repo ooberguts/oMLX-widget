@@ -35,8 +35,8 @@ uses another Mac's models needs macOS 14 or later.
 1. Open the widget and choose **Run models on this Mac**. It downloads the
    official oMLX engine (about 400 MB), checks it and starts it.
 2. Download a model in the **Models** tab.
-3. To share it, open the **Network** tab, turn sharing on, and press **Copy
-   pairing code**.
+3. To share it, open the **Network** tab and turn sharing on. Leave the widget
+   running while you connect other computers.
 
 While sharing is on, the Mac does not go to sleep on its own and announces itself
 on your network. If macOS asks whether to accept incoming connections, allow it.
@@ -47,11 +47,16 @@ It needs only the widget and Hermes Agent.
 
 1. Install the widget with the command above and choose **Use another Mac's
    models**.
-2. Paste the pairing code and press **Connect**.
+2. Click **Connect** next to the other Mac. Both screens show the same 6-digit
+   number. Check that they match, then press **Allow** on the Mac that runs the
+   models.
 3. Pick a model and a Hermes profile, then press **Use as Hermes model**. The
    profile's `config.yaml` is backed up first.
 
 Allow the widget to access the local network if macOS asks.
+
+If the Mac is not listed, type its address into the box and press **Connect**.
+Or press **Copy pairing code** on that Mac and paste the code there instead.
 
 ## Windows PCs
 
@@ -65,13 +70,15 @@ A Windows PC can use a Mac's models with **oMLX Client**, a single program for
 2. Run it. The program is not signed, so Windows SmartScreen shows "Windows
    protected your PC": choose **More info**, then **Run anyway**. (If your PC has
    Smart App Control turned on, it blocks unsigned programs with no such option.)
-3. On the Mac, open the **Network** tab, turn sharing on and press **Copy pairing
-   code**. Paste it into the client and press **Connect**.
+3. On the Mac, open the **Network** tab and turn sharing on. In the client, click
+   **Connect** next to that Mac. Check that both show the same 6-digit number,
+   then press **Allow** on the Mac.
 4. Pick a model and a Hermes profile, then press **Use as Hermes model**. The
    profile's `config.yaml` is backed up first. Restart Hermes.
 
-**Find hosts** lists the Macs sharing on your network. Allow the program through
-Windows Firewall on private networks if asked.
+Allow the program through Windows Firewall on private networks if asked. If the
+Mac is not listed, type its address instead, or paste its pairing code (**Copy
+pairing code** on the Mac).
 
 The client key is kept in Windows Credential Manager. Hermes needs a copy in its
 `config.yaml` (and the backups of it), as it does on a Mac.
@@ -90,6 +97,11 @@ To remove it, press **Forget host**, then delete the program and
 
 ## Security
 
+- **Click to connect** hands over the pairing code only after someone presses
+  **Allow** on the host. It travels encrypted. Press Allow only if both screens
+  show the same number: a different number means something else on the network
+  is in the way. The host listens on port 47113 only while sharing is on and the
+  widget is running.
 - The pairing code carries a **client key**: it can use models but cannot open
   the admin API or change anything on the host. Treat it like a password.
   **Reset client key** disconnects every paired Mac.
@@ -129,6 +141,8 @@ working. Updating oMLX from the widget switches to the official engine; the old
   are on the same network, local network access is allowed for the widget, and
   the host's firewall allows incoming connections. The pairing code works even
   when Find does not list the host.
+- **Connect says to update the other Mac.** Update oMLX Widget there, open it
+  and check that sharing is on. Click to connect uses port 47113.
 - **The key is rejected.** Copy a new pairing code from the host.
 
 ## Development
@@ -140,6 +154,7 @@ Building needs Apple's Command Line Tools.
 ./package.sh    # dist/oMLX-Widget.zip and .dmg
 node --test tests/*.test.js
 zsh tests/engine.test.sh                               # offline
+zsh tests/pairing.test.sh                              # click to connect
 OMLX_DMG=/path/to/oMLX.dmg zsh tests/engine.test.sh    # with a real engine
 ```
 
@@ -149,7 +164,8 @@ With `OMLX_PYTHON` naming a Python that has PyYAML, its tests also run
 `hermes.py` and compare the two edits. Its version comes from `VERSION`.
 
 The app logic is in `Resources/engine.sh`, `omlxctl`, `settings.py` and
-`hermes.py`; the Swift in `Sources/` stays thin.
+`hermes.py`; the Swift in `Sources/` stays thin. Click to connect is in
+`Sources/pairing.swift`; `pair_relay.py` only carries its requests.
 
 To release, set `VERSION`, then push a matching tag such as `v2.0.0`. The Mac and
 Windows downloads are published together, and only if both build. The Mac app
