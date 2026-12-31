@@ -1696,7 +1696,7 @@ fn day_chart(ui: &mut egui::Ui, days: &[(String, Counts)]) {
             usage::compact(counts.prompt),
             usage::compact(counts.output)
         );
-        ui.interact(column, ui.id().with(("day", i)), egui::Sense::hover())
+        ui.interact(column, ui.scope_id().with(("day", i)), egui::Sense::hover())
             .on_hover_text(text);
     }
 }

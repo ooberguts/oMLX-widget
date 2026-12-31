@@ -110,6 +110,14 @@ open the **Monitor** tab.
   still has, and keeps the count when chats are deleted. Hermes inside WSL isn't
   counted.
 
+On Windows:
+
+<img src="img/windows-speed.png" width="380" alt="The Usage card on Windows: the needle at the current speed, and a dial that ends at the best average">
+
+<img src="img/windows-tokens.png" width="380" alt="This PC's tokens: today, the last 7 days and lifetime, with a bar for each of the last 30 days">
+
+On a Mac:
+
 <img src="img/mac-usage.png" width="380" alt="The Usage card in the widget, with a speed dial and tokens in and out">
 
 ## If something doesn't work
