@@ -96,8 +96,8 @@ final class LiveHost {
 }
 
 // ── Client ───────────────────────────────────────────────────────────────────
-/// What the speedometer of one host shows. The same rules are in
-/// windows/src/live.rs.
+/// What the speedometer of one host shows. windows/src/live.rs has the same rules,
+/// except that its scale ends at the best 5-second average, not the fastest steady speed.
 struct Gauge {
     struct View: Equatable {
         /// writing, reading, idle, average, test, or "" before the first answer

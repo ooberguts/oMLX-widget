@@ -14,9 +14,10 @@ use omlx_client::client::{self, Model, Problem, ProblemKind};
 use omlx_client::discover::{self, Host};
 use omlx_client::easy_pair::{self, Failure, Hello, Paired};
 use omlx_client::hermes::{self, Profile, Target};
+use omlx_client::history::{self, Counts, Snapshot};
 use omlx_client::live::{self, Gauge, Shows};
 use omlx_client::pairing::Pairing;
-use omlx_client::store::{secret, Settings};
+use omlx_client::store::{self, secret, Settings};
 use omlx_client::usage::{self, Stats, Usage};
 use omlx_client::{net, report, update, wsl, VERSION};
 
@@ -35,6 +36,8 @@ const ACCENT: Color32 = Color32::from_rgb(0x5b, 0x9d, 0xff);
 
 const POLL: Duration = Duration::from_secs(6);
 const CONFIRM: Duration = Duration::from_secs(5);
+/// How often this PC's token history is brought up to date.
+const HISTORY: Duration = Duration::from_secs(30);
 /// How long to look before saying nothing was found.
 const PATIENCE: Duration = Duration::from_secs(5);
 /// The models API port, where a typed address does not come with one.
@@ -66,6 +69,7 @@ enum Msg {
     Number(u64, String),
     Approved(u64, Result<Paired, Failure>),
     Report(String),
+    History(Result<Snapshot, String>),
 }
 
 /// A background search that stops when this is dropped.
@@ -138,6 +142,10 @@ pub struct App {
     last_live: Option<Instant>,
     polling: bool,
     last_poll: Option<Instant>,
+    /// This PC's tokens, None until first counted.
+    history: Option<Snapshot>,
+    counting: bool,
+    last_count: Option<Instant>,
 
     code: String,
     connecting: bool,
@@ -199,6 +207,9 @@ impl App {
             last_live: None,
             polling: false,
             last_poll: None,
+            history: None,
+            counting: false,
+            last_count: None,
             code: String::new(),
             connecting: false,
             pair_note: Note::default(),
@@ -266,7 +277,7 @@ impl App {
         if self.pairing.as_ref().map(Pairing::origin) != Some(p.origin()) {
             self.save_max();
             self.usage = Usage::default();
-            let max = lock(&self.settings).max_tps.get(&p.origin()).copied();
+            let max = lock(&self.settings).best_tps.get(&p.origin()).copied();
             self.gauge = Gauge::new(max);
         }
         self.live_polling = false;
@@ -285,6 +296,7 @@ impl App {
         self.via = None;
         self.failed = None;
         self.copy_note.clear();
+        self.last_count = None;
         self.refresh_hermes();
     }
 
@@ -523,8 +535,8 @@ impl App {
         let _writes = lock(&FILE_WRITES);
         let mut s = lock(&self.settings);
         let changed = match self.gauge.max() {
-            Some(max) => s.max_tps.insert(origin, max) != Some(max),
-            None => s.max_tps.remove(&origin).is_some(),
+            Some(max) => s.best_tps.insert(origin, max) != Some(max),
+            None => s.best_tps.remove(&origin).is_some(),
         };
         if changed {
             // the next change writes it again if this fails
@@ -568,6 +580,26 @@ impl App {
                 self.remote = Remote::Trouble(problem);
             }
         }
+    }
+
+    /// Add what Hermes on this PC has used to the history.
+    fn count_history(&mut self) {
+        let (Some(p), Some(dir)) = (&self.pairing, store::data_dir()) else {
+            return;
+        };
+        let known = lock(&self.settings).address;
+        let mut hosts = vec![format!("{}:{}", p.host, p.port)];
+        let addresses = known.into_iter().chain(self.via);
+        hosts.extend(addresses.map(|ip| format!("{ip}:{}", p.port)));
+        self.counting = true;
+        self.last_count = Some(Instant::now());
+        let root = self.hermes_root.clone();
+        self.spawn(move || {
+            let profiles = root.map(|r| hermes::discover(&r)).unwrap_or_default();
+            let homes: Vec<PathBuf> = profiles.into_iter().map(|p| p.home).collect();
+            let file = dir.join("history.json");
+            Msg::History(history::refresh(&file, &homes, &hosts, &FILE_WRITES))
+        });
     }
 
     /// Profiles on this PC, and Hermes installs in WSL.
@@ -774,6 +806,14 @@ impl App {
                     self.ctx.copy_text(text);
                     self.copy_note
                         .set(DIM, "Copied. Paste it to whoever is helping.");
+                }
+                Msg::History(result) => {
+                    self.counting = false;
+                    match result {
+                        Ok(counted) => self.history = Some(counted),
+                        // the figures already shown still stand
+                        Err(e) => self.history.get_or_insert_default().problem = Some(e),
+                    }
                 }
                 _ => {} // answers for an earlier pairing
             }
@@ -1039,6 +1079,13 @@ impl App {
                 self.gauge.reset();
                 self.save_max();
             }
+        }
+
+        if !rejected {
+            let wsl = !self.wsl.is_empty();
+            card(ui, "This PC's tokens", |ui| {
+                history_card(ui, self.history.as_ref(), wsl)
+            });
         }
 
         if rejected {
@@ -1404,6 +1451,13 @@ impl eframe::App for App {
         if self.gauge.due_save(Instant::now(), false) {
             self.save_max();
         }
+        // whether or not the Mac answers: the history is this PC's own
+        if self.pairing.is_some() {
+            if !self.counting && self.last_count.is_none_or(|t| t.elapsed() >= HISTORY) {
+                self.count_history();
+            }
+            ctx.request_repaint_after(POLL);
+        }
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -1505,7 +1559,8 @@ fn usage_card(ui: &mut egui::Ui, u: &Usage, gauge: &Gauge) -> bool {
     let mut reset = false;
     ui.horizontal(|ui| {
         let shown = |v: Option<f64>| v.map(live::short).unwrap_or_else(|| "—".into());
-        ui.label(format!("Max {}", shown(gauge.max())));
+        ui.label(format!("Max average {}", shown(gauge.max())))
+            .on_hover_text("The best speed held for 5 seconds. The end of the dial.");
         ui.add_space(6.0);
         ui.label(format!("Average {}", shown(average)))
             .on_hover_text("Writing speed since the server started");
@@ -1515,7 +1570,7 @@ fn usage_card(ui: &mut egui::Ui, u: &Usage, gauge: &Gauge) -> bool {
         }
     });
     if gauge.unavailable() {
-        hint(ui, "Live speed needs oMLX Widget 2.3.0 open on the Mac.");
+        warning(ui, "The needle shows the average. For the current speed, open oMLX Widget 2.3.0 or later on the Mac.");
     }
 
     let Some(now) = u.now else {
@@ -1551,12 +1606,102 @@ fn usage_card(ui: &mut egui::Ui, u: &Usage, gauge: &Gauge) -> bool {
     }
     hint(
         ui,
-        "Counts every computer using this Mac. Updates when a reply finishes.",
+        "These count every computer using this Mac. Updates when a reply finishes.",
     );
     reset
 }
 
-/// A 240 degree dial whose far end is the fastest speed seen.
+/// The "This PC's tokens" card. `wsl` if there is a Hermes it cannot count.
+fn history_card(ui: &mut egui::Ui, history: Option<&Snapshot>, wsl: bool) {
+    let Some(h) = history else {
+        hint(ui, "Counting...");
+        return;
+    };
+    let total = h.total;
+    let outdated = h.too_old && !h.found;
+    if total != Counts::default() {
+        ui.label(RichText::new(usage::compact(total.tokens())).size(26.0));
+        if let Some(day) = &h.first_day {
+            hint(ui, &format!("tokens since {day}"));
+        }
+        let (today, week) = (h.today(), h.week());
+        ui.columns(4, |c| {
+            hint(&mut c[1], "Today");
+            hint(&mut c[2], "7 days");
+            hint(&mut c[3], "Lifetime");
+        });
+        for (name, today, week, all) in [
+            ("In", today.prompt, week.prompt, total.prompt),
+            ("of which reused", today.cached, week.cached, total.cached),
+            ("Out", today.output, week.output, total.output),
+            ("Requests", today.requests, week.requests, total.requests),
+        ] {
+            ui.columns(4, |c| {
+                hint(&mut c[0], name);
+                c[1].label(usage::compact(today));
+                c[2].label(usage::compact(week));
+                c[3].label(usage::compact(all));
+            });
+        }
+        day_chart(ui, &h.days);
+        hint(ui, "Last 30 days");
+    } else if !outdated && h.problem.is_none() {
+        hint(
+            ui,
+            "Nothing yet. Tokens appear here after Hermes on this PC uses oMLX.",
+        );
+    }
+    if outdated {
+        hint(
+            ui,
+            "Update Hermes to see this PC's tokens: this version doesn't record them.",
+        );
+    }
+    if let Some(problem) = &h.problem {
+        warning(ui, problem);
+    }
+    hint(
+        ui,
+        "Counts Hermes on this PC using oMLX. Kept here even if Hermes deletes old chats.",
+    );
+    if wsl {
+        hint(ui, "Hermes inside WSL is not counted.");
+    }
+}
+
+/// A bar for each day's tokens in and out.
+fn day_chart(ui: &mut egui::Ui, days: &[(String, Counts)]) {
+    const HEIGHT: f32 = 48.0;
+    let (rect, _) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width(), HEIGHT),
+        egui::Sense::hover(),
+    );
+    let most = days.iter().map(|(_, c)| c.tokens()).max().unwrap_or(0);
+    let step = rect.width() / days.len().max(1) as f32;
+    for (i, (day, counts)) in days.iter().enumerate() {
+        let left = rect.left() + step * i as f32;
+        let (height, color) = match counts.tokens() {
+            0 => (1.0, LINE),
+            n => ((HEIGHT * (n as f32 / most as f32)).max(2.0), ACCENT),
+        };
+        let bar = egui::Rect::from_min_max(
+            egui::pos2(left + 1.0, rect.bottom() - height),
+            egui::pos2(left + step - 1.0, rect.bottom()),
+        );
+        ui.painter().rect_filled(bar, CornerRadius::same(1), color);
+        let column =
+            egui::Rect::from_min_size(egui::pos2(left, rect.top()), egui::vec2(step, HEIGHT));
+        let text = format!(
+            "{day}: {} in, {} out",
+            usage::compact(counts.prompt),
+            usage::compact(counts.output)
+        );
+        ui.interact(column, ui.id().with(("day", i)), egui::Sense::hover())
+            .on_hover_text(text);
+    }
+}
+
+/// A 240 degree dial whose far end is the best average speed.
 fn speedometer(ui: &mut egui::Ui, view: &live::View, average: Option<f64>) {
     const RADIUS: f32 = 96.0;
     let (rect, _) = ui.allocate_exact_size(
@@ -1637,6 +1782,10 @@ fn card(ui: &mut egui::Ui, title: &str, body: impl FnOnce(&mut egui::Ui)) {
 
 fn hint(ui: &mut egui::Ui, text: &str) {
     ui.add(egui::Label::new(RichText::new(text).size(12.5).color(DIM)).wrap());
+}
+
+fn warning(ui: &mut egui::Ui, text: &str) {
+    ui.add(egui::Label::new(RichText::new(text).size(12.5).color(WARN)).wrap());
 }
 
 fn primary(text: &str) -> egui::Button<'static> {

@@ -95,15 +95,20 @@ You need version 2.3.0 or later. On Windows, look at the **Usage** card. On a Ma
 open the **Monitor** tab.
 
 - **The dial** shows how fast the model is writing right now, in tokens per second.
-  The end of the dial is the fastest speed seen so far, so it grows when you beat
-  it. **Average** covers the time since the Mac's server started. **Reset max**
-  starts the maximum again.
+  On Windows (2.4.0 or later), the needle is the current speed and the end of the
+  dial is the best average held for 5 seconds. On a Mac, the end is the fastest
+  speed seen so far. It grows when you beat it. **Average** covers the time since
+  the Mac's server started. **Reset max** starts the maximum again.
 - The live needle needs oMLX Widget 2.3.0 or later open on the Mac that runs the
   model. Without it, the dial shows the average.
 - **In** is what was sent to the model, including the part it had already read and
   could reuse. **Out** is what the model wrote.
-- Everything here covers every computer using that Mac. The token counts change
+- Everything above covers every computer using that Mac. The token counts change
   when a reply finishes.
+- On Windows (2.4.0 or later), **This PC's tokens** is different: it counts only
+  Hermes on this PC, over its whole life. It includes earlier chats that Hermes
+  still has, and keeps the count when chats are deleted. Hermes inside WSL isn't
+  counted.
 
 <img src="img/mac-usage.png" width="380" alt="The Usage card in the widget, with a speed dial and tokens in and out">
 

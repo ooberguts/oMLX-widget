@@ -19,8 +19,8 @@ pub struct Settings {
     pub auto_update: bool,
     /// An update that failed to start; not installed automatically again.
     pub failed_version: Option<String>,
-    /// The fastest speed seen from each host, by origin.
-    pub max_tps: BTreeMap<String, f64>,
+    /// The best average speed seen from each host, by origin.
+    pub best_tps: BTreeMap<String, f64>,
 }
 
 pub fn data_dir() -> Option<PathBuf> {
@@ -43,7 +43,7 @@ impl Settings {
             address: text("address").and_then(|a| a.parse().ok()),
             auto_update: j["auto_update"].as_bool().unwrap_or(false),
             failed_version: text("failed_version"),
-            max_tps: j["max_tps"]
+            best_tps: j["best_tps"]
                 .as_object()
                 .into_iter()
                 .flatten()
@@ -58,7 +58,7 @@ impl Settings {
             "address": self.address,
             "auto_update": self.auto_update,
             "failed_version": self.failed_version,
-            "max_tps": self.max_tps,
+            "best_tps": self.best_tps,
         })
         .to_string()
     }
@@ -202,7 +202,7 @@ mod tests {
             address: Some(Ipv4Addr::new(192, 168, 1, 5)),
             auto_update: true,
             failed_version: Some("9.0.0".into()),
-            max_tps: [("http://h:1".to_string(), 112.5)].into(),
+            best_tps: [("http://h:1".to_string(), 112.5)].into(),
         };
         assert_eq!(Settings::from_json(&s.to_json()), s);
         assert_eq!(Settings::from_json("not json"), Settings::default());
@@ -217,13 +217,19 @@ mod tests {
         assert_eq!(s.origin.as_deref(), Some("http://h.local:8000"));
         assert!(s.auto_update);
         assert_eq!(s.address, None);
-        assert!(s.max_tps.is_empty());
+        assert!(s.best_tps.is_empty());
     }
 
     #[test]
     fn ignores_a_bad_maximum() {
-        let s = Settings::from_json(r#"{"max_tps":{"a":-1,"b":"9","c":1e9,"d":112}}"#);
-        assert_eq!(s.max_tps, [("d".to_string(), 112.0)].into());
+        let s = Settings::from_json(r#"{"best_tps":{"a":-1,"b":"9","c":1e9,"d":112}}"#);
+        assert_eq!(s.best_tps, [("d".to_string(), 112.0)].into());
+    }
+
+    #[test]
+    fn ignores_the_momentary_peaks_of_older_versions() {
+        let s = Settings::from_json(r#"{"max_tps":{"a":962}}"#);
+        assert!(s.best_tps.is_empty());
     }
 
     #[test]
