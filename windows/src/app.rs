@@ -14,8 +14,10 @@ use omlx_client::client::{self, Model, Problem, ProblemKind};
 use omlx_client::discover::{self, Host};
 use omlx_client::easy_pair::{self, Failure, Hello, Paired};
 use omlx_client::hermes::{self, Profile, Target};
+use omlx_client::live::{self, Gauge, Shows};
 use omlx_client::pairing::Pairing;
 use omlx_client::store::{secret, Settings};
+use omlx_client::usage::{self, Stats, Usage};
 use omlx_client::{net, report, update, wsl, VERSION};
 
 use crate::updater::{lock, Command, Status, Updater, FILE_WRITES};
@@ -47,8 +49,14 @@ enum Msg {
         Option<Ipv4Addr>,
         Option<Ipv4Addr>,
     ),
-    Models(u64, Result<Vec<Model>, Problem>, Option<Ipv4Addr>),
-    Tested(u64, String, Result<(), String>),
+    Models(
+        u64,
+        Result<Vec<Model>, Problem>,
+        Option<Ipv4Addr>,
+        Option<Stats>,
+    ),
+    Tested(u64, String, Result<Option<f64>, String>),
+    Live(u64, Option<live::Reading>),
     Profiles(Vec<Profile>),
     Applied(u64, Result<hermes::Applied, String>),
     Wsl(u64, Vec<wsl::Install>, Option<IpAddr>),
@@ -124,6 +132,10 @@ pub struct App {
     remote: Remote,
     models: Vec<Model>,
     model: String,
+    usage: Usage,
+    gauge: Gauge,
+    live_polling: bool,
+    last_live: Option<Instant>,
     polling: bool,
     last_poll: Option<Instant>,
 
@@ -181,6 +193,10 @@ impl App {
             remote: Remote::Connecting,
             models: Vec::new(),
             model: String::new(),
+            usage: Usage::default(),
+            gauge: Gauge::default(),
+            live_polling: false,
+            last_live: None,
             polling: false,
             last_poll: None,
             code: String::new(),
@@ -247,6 +263,14 @@ impl App {
     /// Start using `p`: forget what was known of any other host.
     fn connected_to(&mut self, p: Pairing) {
         self.generation += 1;
+        if self.pairing.as_ref().map(Pairing::origin) != Some(p.origin()) {
+            self.save_max();
+            self.usage = Usage::default();
+            let max = lock(&self.settings).max_tps.get(&p.origin()).copied();
+            self.gauge = Gauge::new(max);
+        }
+        self.live_polling = false;
+        self.last_live = None;
         self.pairing = Some(p);
         self.remote = Remote::Connecting;
         self.models.clear();
@@ -371,6 +395,7 @@ impl App {
         self.connecting = true;
         self.generation += 1;
         self.polling = false;
+        self.live_polling = false;
         self.failed = None;
         self.pair_note
             .set(DIM, format!("Connecting to {}...", p.host));
@@ -432,6 +457,8 @@ impl App {
                     format!("Paired with {host}.{note}"),
                 );
                 self.got_models(Ok(models), via);
+                // ask for the usage now rather than a whole interval from now
+                self.last_poll = None;
             }
             Err(problem) => {
                 self.pair_note
@@ -454,7 +481,12 @@ impl App {
         let remembered = lock(&self.settings).address;
         self.spawn(move || {
             let (result, via) = client::models(&p, remembered);
-            Msg::Models(generation, result, via)
+            // one message, so that an older status can never arrive after a newer one
+            let status = result
+                .is_ok()
+                .then(|| client::status_at(&client::base_url(&p, via), &p))
+                .flatten();
+            Msg::Models(generation, result, via, status)
         });
     }
 
@@ -465,6 +497,37 @@ impl App {
         if s.address != Some(ip) {
             s.address = Some(ip);
             // the next pairing or success saves it again if this fails
+            let _ = s.save();
+        }
+    }
+
+    /// Ask the host how fast it is going.
+    fn poll_live(&mut self) {
+        let Some(p) = self.pairing.clone() else {
+            return;
+        };
+        self.live_polling = true;
+        self.last_live = Some(Instant::now());
+        let (via, generation) = (self.via, self.generation);
+        self.spawn(move || {
+            let reading = client::live_at(&client::live_url(&p, via), &p);
+            Msg::Live(generation, reading)
+        });
+    }
+
+    /// Write the current host's maximum with its settings.
+    fn save_max(&mut self) {
+        let Some(origin) = self.pairing.as_ref().map(Pairing::origin) else {
+            return;
+        };
+        let _writes = lock(&FILE_WRITES);
+        let mut s = lock(&self.settings);
+        let changed = match self.gauge.max() {
+            Some(max) => s.max_tps.insert(origin, max) != Some(max),
+            None => s.max_tps.remove(&origin).is_some(),
+        };
+        if changed {
+            // the next change writes it again if this fails
             let _ = s.save();
         }
     }
@@ -612,13 +675,30 @@ impl App {
                 Msg::Paired(g, p, result, via, address) if g == self.generation => {
                     self.paired(p, result, via, address)
                 }
-                Msg::Models(g, result, via) if g == self.generation => self.got_models(result, via),
+                Msg::Models(g, result, via, status) if g == self.generation => {
+                    if result.is_ok() {
+                        self.usage.update(status);
+                    }
+                    self.got_models(result, via)
+                }
                 Msg::Tested(g, model, result) if g == self.generation => {
                     self.testing = None;
                     match result {
-                        Ok(()) => self.test_note.set(OK, format!("{model} answered.")),
+                        Ok(tps) => {
+                            let speed = tps
+                                .map(|v| format!(", {v:.0} tok/s"))
+                                .unwrap_or_default();
+                            self.test_note.set(OK, format!("{model} answered{speed}."));
+                            if let Some(v) = tps {
+                                self.gauge.test_speed(v, Instant::now());
+                            }
+                        }
                         Err(e) => self.test_note.set(CRIT, e),
                     }
+                }
+                Msg::Live(g, reading) if g == self.generation => {
+                    self.live_polling = false;
+                    self.gauge.sample(reading, Instant::now());
                 }
                 Msg::Profiles(found) => {
                     if !found.iter().any(|p| Some(&p.home) == self.profile.as_ref()) {
@@ -950,6 +1030,17 @@ impl App {
             self.copy_details();
         }
 
+        if connected {
+            let mut reset = false;
+            card(ui, "Usage", |ui| {
+                reset = usage_card(ui, &self.usage, &self.gauge)
+            });
+            if reset {
+                self.gauge.reset();
+                self.save_max();
+            }
+        }
+
         if rejected {
             card(ui, "Pair again", |ui| self.pairing_form(ui));
         }
@@ -1187,6 +1278,8 @@ impl App {
 
     fn forget(&mut self) {
         self.confirm_forget = None;
+        self.save_max();
+        self.live_polling = false;
         let result = {
             let _writes = lock(&FILE_WRITES);
             secret::delete(secret::TARGET).and_then(|_| {
@@ -1299,6 +1392,18 @@ impl eframe::App for App {
             }
             ctx.request_repaint_after(POLL);
         }
+        // live speed, only while it can be seen
+        let minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
+        if self.pairing.is_some() && matches!(self.remote, Remote::Connected) && !minimized {
+            let interval = self.gauge.interval();
+            if !self.live_polling && self.last_live.is_none_or(|t| t.elapsed() >= interval) {
+                self.poll_live();
+            }
+            ctx.request_repaint_after(Duration::from_secs(1));
+        }
+        if self.gauge.due_save(Instant::now(), false) {
+            self.save_max();
+        }
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -1341,6 +1446,9 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self) {
+        if self.gauge.due_save(Instant::now(), true) {
+            self.save_max();
+        }
         // so the Mac does not keep asking about a PC that has gone
         if let Some(a) = self.attempt.take() {
             a.cancel.store(true, Ordering::Relaxed);
@@ -1386,6 +1494,126 @@ fn style(ctx: &egui::Context) {
             };
         }
     });
+}
+
+/// The Usage card. True if "Reset max" was clicked.
+fn usage_card(ui: &mut egui::Ui, u: &Usage, gauge: &Gauge) -> bool {
+    let average = u.now.and_then(|s| s.writing);
+    let view = gauge.view(average, Instant::now());
+    speedometer(ui, &view, average);
+
+    let mut reset = false;
+    ui.horizontal(|ui| {
+        let shown = |v: Option<f64>| v.map(live::short).unwrap_or_else(|| "—".into());
+        ui.label(format!("Max {}", shown(gauge.max())));
+        ui.add_space(6.0);
+        ui.label(format!("Average {}", shown(average)))
+            .on_hover_text("Writing speed since the server started");
+        ui.add_space(6.0);
+        if gauge.max().is_some() {
+            reset = ui.link("Reset max").clicked();
+        }
+    });
+    if gauge.unavailable() {
+        hint(ui, "Live speed needs oMLX Widget 2.3.0 open on the Mac.");
+    }
+
+    let Some(now) = u.now else {
+        hint(ui, "Usage is not available from this Mac.");
+        return reset;
+    };
+    hint(
+        ui,
+        &format!("Reading {} on average", usage::speed(now.reading)),
+    );
+    ui.add_space(2.0);
+    let total = now.totals;
+    let started = now.uptime.map(usage::ago).unwrap_or_default();
+    ui.columns(3, |c| {
+        hint(&mut c[1], "Since you opened this");
+        hint(&mut c[2], "Since the server started");
+        hint(&mut c[2], &started);
+    });
+    for (name, opened, all) in [
+        ("In", u.opened.prompt, total.prompt),
+        ("of which reused", u.opened.cached, total.cached),
+        ("Out", u.opened.completion, total.completion),
+        ("Requests", u.opened.requests, total.requests),
+    ] {
+        ui.columns(3, |c| {
+            hint(&mut c[0], name);
+            c[1].label(usage::compact(opened));
+            c[2].label(usage::compact(all));
+        });
+    }
+    if let Some(busy) = usage::busy(now.active, now.waiting) {
+        ui.label(RichText::new(busy).color(ACCENT));
+    }
+    hint(
+        ui,
+        "Counts every computer using this Mac. Updates when a reply finishes.",
+    );
+    reset
+}
+
+/// A 240 degree dial whose far end is the fastest speed seen.
+fn speedometer(ui: &mut egui::Ui, view: &live::View, average: Option<f64>) {
+    const RADIUS: f32 = 96.0;
+    let (rect, _) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width(), 194.0),
+        egui::Sense::hover(),
+    );
+    let centre = egui::pos2(rect.center().x, rect.top() + RADIUS + 8.0);
+    // fraction 0 is down to the left, 1 is down to the right
+    let at = |f: f32, r: f32| {
+        let a = (150.0 + 240.0 * f).to_radians();
+        centre + egui::vec2(a.cos(), a.sin()) * r
+    };
+    // eases towards each new sample, and repaints only while moving
+    let target = view.fraction(view.value.unwrap_or(0.0)) as f32;
+    let f = ui
+        .ctx()
+        .animate_value_with_time(ui.id().with("needle"), target, 0.6);
+
+    let painter = ui.painter();
+    let arc = |to: f32, color: Color32| {
+        let points = (0..=60).map(|i| at(to * i as f32 / 60.0, RADIUS)).collect();
+        painter.add(egui::Shape::line(points, Stroke::new(9.0, color)));
+    };
+    arc(1.0, LINE);
+    if f > 0.001 {
+        arc(f, ACCENT);
+    }
+    let text = |pos: egui::Pos2, text: String, size: f32, color: Color32| {
+        let font = egui::FontId::proportional(size);
+        painter.text(pos, egui::Align2::CENTER_CENTER, text, font, color);
+    };
+    for i in 0..=4 {
+        let part = i as f32 / 4.0;
+        let label = live::short(view.full * f64::from(part));
+        text(at(part, RADIUS - 20.0), label, 11.0, DIM);
+    }
+    if let Some(avg) = average {
+        let part = view.fraction(avg) as f32;
+        let ends = [at(part, RADIUS - 8.0), at(part, RADIUS + 8.0)];
+        painter.line_segment(ends, Stroke::new(2.0, TEXT));
+    }
+    painter.line_segment([centre, at(f, RADIUS - 34.0)], Stroke::new(3.0, TEXT));
+    painter.circle_filled(centre, 6.0, TEXT);
+
+    let below = |dy: f32| centre + egui::vec2(0.0, dy);
+    let value = view.value.map(live::short).unwrap_or_else(|| "—".into());
+    text(below(36.0), value, 30.0, TEXT);
+    text(below(56.0), "tok/s".into(), 11.0, DIM);
+    let shows = match view.shows {
+        Shows::Waiting => "",
+        Shows::Writing => "Writing",
+        Shows::Reading => "Reading the prompt",
+        Shows::Idle => "Idle",
+        Shows::Average => "Average",
+        Shows::Test => "Last test",
+    };
+    text(below(76.0), shows.into(), 13.0, DIM);
 }
 
 fn card(ui: &mut egui::Ui, title: &str, body: impl FnOnce(&mut egui::Ui)) {

@@ -1,15 +1,20 @@
-//! The two calls a client makes to a host: the model list and a chat test.
+//! The calls a client makes to a host: the model list, status, live speed and
+//! a chat test.
 //! Only ever with the client key, never through a proxy, never following a
 //! redirect (which could carry the key somewhere else).
 
 use std::net::{IpAddr, Ipv4Addr, ToSocketAddrs};
 use std::time::Duration;
 
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine;
 use serde_json::{json, Value};
 use ureq::config::IpFamily;
 use ureq::Agent;
 
+use crate::live;
 use crate::pairing::Pairing;
+use crate::usage::{self, Stats};
 
 const MAX_BODY: u64 = 4 * 1024 * 1024;
 
@@ -226,14 +231,77 @@ pub fn models_at(base: &str, p: &Pairing) -> Result<Vec<Model>, Problem> {
     }
 }
 
+/// GET /api/status. None if it cannot be had (an older host has no such path),
+/// which says nothing about the connection.
+pub fn status_at(base: &str, p: &Pairing) -> Option<Stats> {
+    let mut reply = agent(REACH, Duration::from_secs(5))
+        .get(format!("{base}/api/status"))
+        .header("Authorization", format!("Bearer {}", p.key))
+        .call()
+        .ok()?;
+    if reply.status().as_u16() != 200 {
+        return None;
+    }
+    let text = reply
+        .body_mut()
+        .with_config()
+        .limit(MAX_BODY)
+        .read_to_string()
+        .ok()?;
+    usage::read(&serde_json::from_str(&text).ok()?)
+}
+
+/// Where the host's `/live` is, by the route that works.
+pub fn live_url(p: &Pairing, via: Option<Ipv4Addr>) -> String {
+    let host = via.map_or_else(|| p.host.clone(), |ip| ip.to_string());
+    format!("http://{host}:{}", crate::easy_pair::PORT)
+}
+
+/// POST /live on the pairing port. The key stays here; only a proof of it goes.
+pub fn live_at(base: &str, p: &Pairing) -> Option<live::Reading> {
+    let mut nonce = [0; 16];
+    getrandom::fill(&mut nonce).ok()?;
+    let body = json!({
+        "v": 1,
+        "nonce": STANDARD.encode(nonce),
+        "proof": STANDARD.encode(live::proof(&p.key, &nonce)?),
+    });
+    let wait = Duration::from_secs(3);
+    let mut reply = agent(wait, wait)
+        .post(format!("{base}/live"))
+        .header("Content-Type", "application/json")
+        .send(body.to_string())
+        .ok()?;
+    if reply.status().as_u16() != 200 {
+        return None;
+    }
+    let text = reply
+        .body_mut()
+        .with_config()
+        .limit(4096)
+        .read_to_string()
+        .ok()?;
+    live::parse(&serde_json::from_str(&text).ok()?)
+}
+
 /// POST /v1/chat/completions. The limits are generous: a thinking model spends
 /// tokens before it answers, and a first request may have to load the model.
-pub fn chat_test(p: &Pairing, via: Option<Ipv4Addr>, model: &str) -> Result<(), String> {
+/// Returns how fast the answer was written, if the host says.
+pub fn chat_test(
+    p: &Pairing,
+    via: Option<Ipv4Addr>,
+    model: &str,
+) -> Result<Option<f64>, String> {
     // the route the model list just came by; a chat is not sent twice
     chat_test_at(&base_url(p, via), p, model, Duration::from_secs(300))
 }
 
-pub fn chat_test_at(base: &str, p: &Pairing, model: &str, timeout: Duration) -> Result<(), String> {
+pub fn chat_test_at(
+    base: &str,
+    p: &Pairing,
+    model: &str,
+    timeout: Duration,
+) -> Result<Option<f64>, String> {
     let body = json!({
         "model": model,
         "messages": [{"role": "user", "content": "Reply with: ok"}],
@@ -281,7 +349,7 @@ pub fn chat_test_at(base: &str, p: &Pairing, model: &str, timeout: Duration) -> 
         return Err(format!("HTTP {code}: {detail}"));
     }
     if code == 200 && json["choices"].as_array().is_some_and(|c| !c.is_empty()) {
-        Ok(())
+        Ok(usage::tps(&json["usage"]["generation_tokens_per_second"]))
     } else {
         Err(format!("HTTP {code}: unexpected reply"))
     }
