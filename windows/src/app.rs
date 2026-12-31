@@ -1531,7 +1531,7 @@ fn usage_card(ui: &mut egui::Ui, u: &Usage, gauge: &Gauge) -> bool {
     let started = now.uptime.map(usage::ago).unwrap_or_default();
     ui.columns(3, |c| {
         hint(&mut c[1], "Since you opened this");
-        hint(&mut c[2], "Since the server started");
+        hint(&mut c[2], "Since server start");
         hint(&mut c[2], &started);
     });
     for (name, opened, all) in [
@@ -1573,7 +1573,7 @@ fn speedometer(ui: &mut egui::Ui, view: &live::View, average: Option<f64>) {
     let target = view.fraction(view.value.unwrap_or(0.0)) as f32;
     let f = ui
         .ctx()
-        .animate_value_with_time(ui.id().with("needle"), target, 0.6);
+        .animate_value_with_time(ui.scope_id().with("needle"), target, 0.6);
 
     let painter = ui.painter();
     let arc = |to: f32, color: Color32| {
