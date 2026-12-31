@@ -1,6 +1,8 @@
-//! The speedometer: what the host's `/live` says, and what to show for it. The
-//! same rules are in Sources/live.swift.
+//! The speedometer: what the host's `/live` says, and what to show for it.
+//! Sources/live.swift has the same rules, except that the Mac's scale ends at the
+//! fastest steady speed rather than the best average.
 
+use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use hmac::digest::{KeyInit, Mac};
@@ -10,6 +12,8 @@ use sha2::Sha256;
 
 /// Nothing real is faster than this, in tokens per second.
 pub const FASTEST: f64 = 10_000.0;
+/// How many readings, one a second, the maximum is an average of.
+const RUN: usize = 5;
 /// How long the maximum has to hold before it is written.
 const SETTLE: Duration = Duration::from_secs(5);
 /// How long a test reply stands in for a live speed.
@@ -92,6 +96,8 @@ impl View {
 #[derive(Clone, Debug, Default)]
 pub struct Gauge {
     max: Option<f64>,
+    /// The latest speeds of unbroken steady writing, at most `RUN`.
+    run: VecDeque<f64>,
     reading: Option<Reading>,
     failures: u32,
     test: Option<(f64, Instant)>,
@@ -106,7 +112,7 @@ impl Gauge {
         }
     }
 
-    /// The fastest steady speed seen.
+    /// The best average speed held for `RUN` seconds of writing.
     pub fn max(&self) -> Option<f64> {
         self.max
     }
@@ -129,11 +135,21 @@ impl Gauge {
         self.failures = 0;
         self.test = None;
         self.reading = Some(r);
-        if r.state == State::Writing && r.steady {
-            if let Some(v) = believable(r.tps).filter(|v| *v > self.max.unwrap_or(0.0)) {
-                self.max = Some(v);
-                self.unsaved = Some(now);
-            }
+        if r.state != State::Writing || !r.steady {
+            self.run.clear();
+            return;
+        }
+        self.run.push_back(r.tps);
+        if self.run.len() > RUN {
+            self.run.pop_front();
+        }
+        if self.run.len() < RUN {
+            return;
+        }
+        let mean = self.run.iter().sum::<f64>() / RUN as f64;
+        if let Some(v) = believable(mean).filter(|v| *v > self.max.unwrap_or(0.0)) {
+            self.max = Some(v);
+            self.unsaved = Some(now);
         }
     }
 
@@ -147,6 +163,7 @@ impl Gauge {
 
     pub fn reset(&mut self) {
         self.max = None;
+        self.run.clear();
         self.unsaved = None;
     }
 
@@ -179,10 +196,11 @@ impl Gauge {
                 None => (Shows::Waiting, None),
             }
         };
+        let known = self.max.into_iter().chain(average);
         View {
             shows,
             value,
-            full: self.max.or(average).unwrap_or(50.0),
+            full: known.reduce(f64::max).unwrap_or(50.0),
         }
     }
 }

@@ -42,32 +42,54 @@ fn odd_replies_are_refused() {
 }
 
 #[test]
-fn the_far_end_is_the_fastest_steady_speed() {
+fn the_maximum_is_the_best_five_second_average() {
     let t = Instant::now();
     let at = |s| t + Duration::from_secs(s);
     let mut g = Gauge::default();
     assert_eq!(g.view(None, t).full, 50.0);
     assert_eq!(g.view(Some(89.6), t).full, 89.6);
 
-    // an unsteady sample moves the needle but never raises the maximum
+    // an unsteady sample moves the needle but never counts
     g.sample(writing(962.0, false), t);
     let v = g.view(Some(89.6), t);
     assert_eq!(g.max(), None);
     assert_eq!(v.fraction(v.value.unwrap()), 1.0);
 
-    g.sample(writing(112.0, true), at(1));
-    g.sample(writing(56.0, true), at(2));
-    let v = g.view(Some(89.6), at(2));
-    assert_eq!((g.max(), v.full, v.fraction(56.0)), (Some(112.0), 112.0, 0.5));
+    // four are too few, and an interruption starts again
+    for s in 1..=4 {
+        g.sample(writing(200.0, true), at(s));
+    }
+    assert_eq!(g.max(), None);
+    g.sample(writing(962.0, false), at(5));
+
+    // a failed poll does not interrupt
+    for (s, tps) in [(6, 100.0), (7, 110.0), (8, 120.0), (9, 130.0)] {
+        g.sample(writing(tps, true), at(s));
+    }
+    g.sample(None, at(10));
+    assert_eq!(g.max(), None);
+    g.sample(writing(140.0, true), at(11));
+    assert_eq!(g.max(), Some(120.0));
+
+    // the needle is the speed now, the far end the better of best and average
+    g.sample(writing(60.0, true), at(12));
+    let v = g.view(Some(89.6), at(12));
+    assert_eq!((g.max(), v.value, v.full), (Some(120.0), Some(60.0), 120.0));
+    assert_eq!(v.fraction(60.0), 0.5);
     assert_eq!((v.fraction(-5.0), v.fraction(500.0)), (0.0, 1.0));
+    assert_eq!(g.view(Some(150.0), at(12)).full, 150.0);
 
-    assert!(!g.due_save(at(5), false));
-    assert!(g.due_save(at(6), false));
+    assert!(!g.due_save(at(15), false));
+    assert!(g.due_save(at(16), false));
     assert!(!g.due_save(at(60), false));
-    g.sample(writing(120.0, true), at(61));
-    assert!(g.due_save(at(61), true));
+    for s in 61..=65 {
+        g.sample(writing(300.0, true), at(s));
+    }
+    assert!(g.due_save(at(65), true));
 
+    // a reset forgets the readings too
     g.reset();
+    g.sample(writing(300.0, true), at(66));
     assert_eq!(g.max(), None);
     for bad in [f64::NAN, f64::INFINITY, -1.0, 0.0, 10_001.0] {
         assert_eq!(Gauge::new(Some(bad)).max(), None, "{bad}");

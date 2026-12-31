@@ -4,6 +4,7 @@ pub mod client;
 pub mod discover;
 pub mod easy_pair;
 pub mod hermes;
+pub mod history;
 pub mod live;
 pub mod net;
 pub mod pairing;
