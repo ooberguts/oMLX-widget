@@ -28,6 +28,12 @@ let kNotInProfile: Set<String> = [
     "qwen4_ple_ssd_offload", "deepseek_v41_engram_ssd_offload",
     "deepseek_v41_ced_prefill_enabled", "trust_remote_code",
 ]
+/// What a client passes to the page from the host's /api/status.
+let kUsageFields: Set<String> = [
+    "uptime_seconds", "total_requests", "active_requests", "waiting_requests",
+    "total_prompt_tokens", "total_cached_tokens", "total_completion_tokens",
+    "avg_prefill_tps", "avg_generation_tps",
+]
 
 // ── GPU ──────────────────────────────────────────────────────────────────────
 /// Live GPU utilisation from the IOKit accelerator's PerformanceStatistics.
@@ -510,6 +516,14 @@ final class Controller: NSObject, NSApplicationDelegate, WKScriptMessageHandler,
     var installError: String?
     var pairingCode: String?        // never sent to the page
     let pairHost = PairHost()
+    let liveHost = LiveHost()
+    // the client's speedometer
+    var gauge = Gauge()
+    var gaugeOrigin: String?        // the host `gauge` belongs to
+    var liveTimer: Timer?
+    var liveBusy = false
+    var liveNext: TimeInterval = 0
+    var monitorShowing = true
     var pairRelay: PairRelay?
     var pairTimer: Timer?
     let pairPanel = PairPanel()
@@ -624,6 +638,8 @@ final class Controller: NSObject, NSApplicationDelegate, WKScriptMessageHandler,
         }
         timer?.invalidate()
         timer = Timer.scheduledTimer(withTimeInterval: kPoll, repeats: true) { [weak self] _ in self?.tick() }
+        liveTimer?.invalidate()
+        liveTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in self?.liveTick() }
     }
 
     // ── roles ──
@@ -782,13 +798,16 @@ final class Controller: NSObject, NSApplicationDelegate, WKScriptMessageHandler,
         guard role == "host", let code = pairingCode, let p = Pairing.parse(code) else { return stopPairing() }
         pairHost.hostName = Host.current().localizedName ?? p.host
         pairHost.port = p.port
+        liveHost.key = p.key
         if pairRelay == nil {
             guard let script = Bundle.main.url(forResource: "pair_relay", withExtension: "py") else {
                 return pairListener("part of the app is missing")
             }
             let relay = PairRelay(python: { pairRelayPython(root: kRoot) }, script: script.path) {
                 [weak self] path, body, ip in
-                self?.pairHost.handle(path, body, ip: ip) ?? (503, [:])
+                guard let self = self else { return (503, [:]) }
+                // apart from pairing, so an attempt under way is left alone
+                return path == "/live" ? self.liveHost.handle(body) : self.pairHost.handle(path, body, ip: ip)
             }
             relay.onState = { [weak self] why in self?.pairListener(why ?? "") }
             pairHost.onPrompt = { [weak self] prompt in
@@ -823,6 +842,7 @@ final class Controller: NSObject, NSApplicationDelegate, WKScriptMessageHandler,
         pairRelay?.stop()
         pairRelay = nil
         pairHost.reset()
+        liveHost.key = nil
         pairPanel.close()
         pairListener("")
     }
@@ -964,12 +984,66 @@ final class Controller: NSObject, NSApplicationDelegate, WKScriptMessageHandler,
                 var state: [String: Any] = ["state": "ok"]
                 if s.code == 200, let j = s.json {
                     state["version"] = (j["version"] as? String) ?? ""
-                    state["active"] = (j["active_requests"] as? Int) ?? 0
-                    state["waiting"] = (j["waiting_requests"] as? Int) ?? 0
+                    // usage.js checks and adds these up
+                    state["usage"] = j.filter { kUsageFields.contains($0.key) }
                 }
                 self.remoteState = state
                 self.sendRemote()
             }
+        }
+    }
+
+    // ── the speedometer ──
+    /// Each host keeps its own maximum.
+    func syncGauge() {
+        guard gaugeOrigin != remoteOrigin else { return }
+        if gauge.dueSave(at: uptime, closing: true) { saveMax() }
+        gaugeOrigin = remoteOrigin
+        let saved = UserDefaults.standard.dictionary(forKey: "maxTps")
+        gauge = Gauge(max: gaugeOrigin.flatMap { saved?[$0] as? Double })
+        liveNext = 0
+    }
+
+    func saveMax() {
+        guard let origin = gaugeOrigin else { return }
+        var saved = UserDefaults.standard.dictionary(forKey: "maxTps") ?? [:]
+        saved[origin] = gauge.max
+        UserDefaults.standard.set(saved, forKey: "maxTps")
+    }
+
+    private var uptime: TimeInterval { ProcessInfo.processInfo.systemUptime }
+
+    func sendGauge() {
+        syncGauge()
+        let average = (remoteState["usage"] as? [String: Any])?["avg_generation_tps"] as? Double
+        let v = gauge.view(average: average, at: uptime)
+        call("window.onGauge", [
+            "shows": v.shows, "value": v.value as Any? ?? NSNull(), "full": v.full, "fraction": v.fraction,
+            "max": gauge.max as Any? ?? NSNull(), "average": believableSpeed(average) as Any? ?? NSNull(),
+            "unavailable": gauge.unavailable,
+        ])
+    }
+
+    /// Once a second: ask the host how fast it is going, while someone can see it.
+    func liveTick() {
+        guard role == "client" else { return }
+        syncGauge()
+        let now = uptime
+        if gauge.dueSave(at: now) { saveMax() }
+        guard remoteState["state"] as? String == "ok", monitorShowing,
+              window.isVisible, !window.isMiniaturized, !NSApp.isHidden else { return }
+        sendGauge()
+        guard !liveBusy, now >= liveNext, let key = remoteKey,
+              let host = (activeOrigin ?? remoteOrigin).flatMap({ URL(string: $0)?.host }) else { return }
+        liveBusy = true
+        let generation = remoteGeneration
+        pairHTTP(host: host, port: kPairPort, timeout: 3)("/live", liveRequest(key: key)) { code, j in
+            self.liveBusy = false
+            guard generation == self.remoteGeneration else { return }
+            self.gauge.sample(code == 200 ? parseLive(j) : nil, at: self.uptime)
+            // a little early, so that the timer does not skip a turn
+            self.liveNext = now + self.gauge.interval - 0.2
+            self.sendGauge()
         }
     }
 
@@ -1002,6 +1076,8 @@ final class Controller: NSObject, NSApplicationDelegate, WKScriptMessageHandler,
             if let bad = problem, bad.state == "rejected" {
                 return result(false, bad.detail)
             }
+            // another host's numbers must not be taken for this one's
+            self.remoteState["usage"] = nil
             self.remoteOrigin = p.origin
             self.remoteAddress = address
             self.activeOrigin = nil
@@ -1096,6 +1172,7 @@ final class Controller: NSObject, NSApplicationDelegate, WKScriptMessageHandler,
         remoteRequest(origin, key: key, "/v1/chat/completions", body: body, timeout: 300) { r in
             var ok = false
             var detail = r.failure ?? "unexpected reply"
+            var tps: Double = 0
             if r.failure == nil, let j = r.json {
                 if let e = j["error"] as? [String: Any] {
                     detail = (e["message"] as? String) ?? "\(e)"
@@ -1104,9 +1181,11 @@ final class Controller: NSObject, NSApplicationDelegate, WKScriptMessageHandler,
                 } else if let ch = j["choices"] as? [[String: Any]], !ch.isEmpty {
                     ok = true
                     detail = "model answered"
+                    tps = (j["usage"] as? [String: Any])?["generation_tokens_per_second"] as? Double ?? 0
+                    self.gauge.testSpeed(tps, at: self.uptime)
                 }
             }
-            self.call("window.onRemoteTest", ["ok": ok, "status": r.code, "detail": detail, "model": model])
+            self.call("window.onRemoteTest", ["ok": ok, "status": r.code, "detail": detail, "model": model, "tps": tps])
         }
     }
 
@@ -1155,6 +1234,7 @@ final class Controller: NSObject, NSApplicationDelegate, WKScriptMessageHandler,
             var snap: [String: Any] = ["up": up, "t": Date().timeIntervalSince1970, "alias": kAlias]
             if let g = gpu { snap["gpu"] = g }
             if let a = activity as? [String: Any], let am = a["active_models"] { snap["activity"] = am }
+            if let a = activity as? [String: Any] { self.liveHost.record(a) }
             if let t = tasks as? [String: Any], let tt = t["tasks"] { snap["tasks"] = tt }
             if let m = models as? [String: Any] { snap["models"] = m }
             // Observe live decode rate per model for peak/low.
@@ -1164,7 +1244,8 @@ final class Controller: NSObject, NSApplicationDelegate, WKScriptMessageHandler,
                     guard let id = r["id"] as? String else { continue }
                     let gen = (r["generating"] as? [[String: Any]]) ?? []
                     let tps = gen.reduce(0.0) { $0 + (($1["tokens_per_second"] as? Double) ?? 0) }
-                    self.store.observe(id, tps)
+                    // the first moments of a reply would record an impossible peak
+                    if steadyRows(gen) { self.store.observe(id, tps) }
                 }
             }
 
@@ -1396,8 +1477,15 @@ final class Controller: NSObject, NSApplicationDelegate, WKScriptMessageHandler,
         case "retryHost":
             remoteRejected = false
             if remoteKey == nil { loadRemoteKey() } else { pollRemote() }
+        case "monitor":
+            monitorShowing = arg == "1"
+        case "resetMax":
+            gauge.reset(at: uptime)
+            saveMax()
+            sendGauge()
         case "remoteState":
             sendRemote()
+            sendGauge()
             call("window.onClickPair", clickState)
         case "remoteTest":
             testRemote(arg)
@@ -1607,6 +1695,7 @@ final class Controller: NSObject, NSApplicationDelegate, WKScriptMessageHandler,
     func applicationShouldTerminateAfterLastWindowClosed(_ a: NSApplication) -> Bool { true }
     func applicationWillTerminate(_ n: Notification) {
         store.flush()
+        if gauge.dueSave(at: uptime, closing: true) { saveMax() }
         stopPairing()
         pairClient?.cancel()
     }

@@ -9,6 +9,7 @@ Both computers need version 2.2.0 or later.
 [Get the Mac ready](#on-the-mac-that-runs-the-model) ·
 [Windows PC](#on-a-windows-pc) ·
 [Another Mac](#on-another-mac) ·
+[Speed and tokens](#see-speed-and-tokens) ·
 [Fix a problem](#if-something-doesnt-work)
 
 ## On the Mac that runs the model
@@ -87,6 +88,24 @@ already installed.
 6. Restart Hermes and send a message.
 
 <img src="img/mac-client.png" width="380" alt="The widget on a second Mac, paired with the host and set as the Hermes model">
+
+## See speed and tokens
+
+You need version 2.3.0 or later. On Windows, look at the **Usage** card. On a Mac,
+open the **Monitor** tab.
+
+- **The dial** shows how fast the model is writing right now, in tokens per second.
+  The end of the dial is the fastest speed seen so far, so it grows when you beat
+  it. **Average** covers the time since the Mac's server started. **Reset max**
+  starts the maximum again.
+- The live needle needs oMLX Widget 2.3.0 or later open on the Mac that runs the
+  model. Without it, the dial shows the average.
+- **In** is what was sent to the model, including the part it had already read and
+  could reuse. **Out** is what the model wrote.
+- Everything here covers every computer using that Mac. The token counts change
+  when a reply finishes.
+
+<img src="img/mac-usage.png" width="380" alt="The Usage card in the widget, with a speed dial and tokens in and out">
 
 ## If something doesn't work
 

@@ -78,6 +78,25 @@
   .stat b{display:block;font-size:17px;font-weight:660;font-variant-numeric:tabular-nums;line-height:1.15}
   .stat span{font-size:9.5px;color:var(--faint);text-transform:uppercase;letter-spacing:.5px;font-weight:600}
 
+  /* usage (client) */
+  .gauge{display:block;width:100%;max-width:260px;margin:0 auto;font-variant-numeric:tabular-nums}
+  .gauge .track,.gauge .filled{fill:none;stroke-width:10;stroke-linecap:round}
+  .gauge .track{stroke:var(--line)}
+  .gauge .filled{stroke:var(--acc);transition:stroke-dasharray .8s ease-out}
+  .gauge #gNeedle{stroke:var(--tx);stroke-width:3;stroke-linecap:round;
+                  transform-origin:120px 112px;transition:transform .8s ease-out}
+  .gauge text{fill:var(--dim);font-size:10px;text-anchor:middle}
+  .gauge #gValue{fill:var(--tx);font-size:30px;font-weight:700}
+  .gfoot{display:flex;justify-content:center;gap:14px;font-size:11.5px;margin-bottom:6px;
+         font-variant-numeric:tabular-nums}
+  .gfoot a{color:var(--acc);cursor:pointer}
+  @media (prefers-reduced-motion:reduce){ .gauge .filled,.gauge #gNeedle{transition:none} }
+  .utab{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:3px 8px;
+        font-size:11.5px;font-variant-numeric:tabular-nums}
+  .utab .uk{color:var(--dim)}
+  .utab .uhd{font-size:10px;color:var(--faint);line-height:1.3;align-self:start}
+  .utab .uhd i{display:block;font-style:normal}
+
   /* rows */
   .sec{display:flex;flex-direction:column;gap:6px}
   .sechd{display:flex;align-items:center;gap:6px;padding:0 2px}
@@ -293,6 +312,37 @@
       <div class="field" style="margin-top:7px">
         <button class="mini" id="rRetry" style="display:none">Try again</button>
         <button class="mini" id="rPair">Pair a host</button></div>
+    </div>
+    <div class="card" id="uCard" style="display:none">
+      <div class="lbl" style="margin-bottom:6px">Usage</div>
+      <svg class="gauge" viewBox="0 0 240 192" role="img" id="gSvg" aria-label="writing speed">
+        <path class="track" d="M33.4 162A100 100 0 1 1 206.6 162"/>
+        <path class="filled" id="gFill" d="M33.4 162A100 100 0 1 1 206.6 162" pathLength="100" stroke-dasharray="0 200"/>
+        <line id="gTick" x1="120" y1="5" x2="120" y2="19" stroke="var(--tx)" stroke-width="2"/>
+        <text id="g0"></text><text id="g1"></text><text id="g2"></text><text id="g3"></text><text id="g4"></text>
+        <line id="gNeedle" x1="120" y1="112" x2="120" y2="50" style="transform:rotate(-120deg)"/>
+        <circle cx="120" cy="112" r="6" fill="var(--tx)"/>
+        <text id="gValue" x="120" y="152"></text>
+        <text x="120" y="167">tok/s</text>
+        <text id="gShows" x="120" y="185"></text>
+      </svg>
+      <div class="gfoot"><span id="gMax"></span><span id="gAvg" title="since the server started"></span>
+        <a id="gReset">Reset max</a></div>
+      <div class="hint" id="gNote" style="display:none">Live speed needs oMLX Widget 2.3.0 open on the host Mac.</div>
+      <div class="hint" id="uNone">Usage is not available from this host.</div>
+      <div id="uBody">
+        <div class="hint" id="uRead" style="margin-bottom:6px"></div>
+        <div class="utab">
+          <span></span><span class="uhd">Since you opened this</span>
+          <span class="uhd">Since the server started<i id="uUp"></i></span>
+          <span class="uk">In</span><span id="uIn"></span><span id="uInAll"></span>
+          <span class="uk">of which reused</span><span id="uCache"></span><span id="uCacheAll"></span>
+          <span class="uk">Out</span><span id="uOut"></span><span id="uOutAll"></span>
+          <span class="uk">Requests</span><span id="uReq"></span><span id="uReqAll"></span>
+        </div>
+        <div class="hint" id="uBusy" style="color:var(--acc)"></div>
+        <div class="hint">Counts every computer using the host. Updates when a reply finishes.</div>
+      </div>
     </div>
     <div class="sec"><div class="sechd"><div class="lbl">Loaded on the host</div></div>
       <div id="rLoaded" class="col" style="gap:6px"></div></div>
@@ -580,6 +630,7 @@
 <div id="toast"></div>
 
 <script src="limits.js"></script>
+<script src="usage.js"></script>
 <script>
 const $ = id => document.getElementById(id);
 const send = (action, arg='') =>
@@ -601,6 +652,7 @@ const panes = {tMon:'paneMon', tMod:'paneMod', tLim:'paneLim', tConn:'paneConn',
 let curTab = 'tMon';
 function showTab(t) {
   curTab = t;
+  send('monitor', t === 'tMon' ? '1' : '0');
   Object.entries(panes).forEach(([tab, pane]) => {
     const on = tab === t;
     $(tab).classList.toggle('sel', on);
@@ -1840,7 +1892,7 @@ $('nNewKey').onclick = () => {
 $('cKeyCopy').onclick = () => send('copyKey');
 
 // ── client ──
-let remoteInfo = null, hostList = [];
+let remoteInfo = null, hostList = [], usage = null;
 const CHIP = {ok:['ok','connected'], connecting:['warn','connecting'], unreachable:['crit','unreachable'],
               rejected:['crit','key rejected'], error:['warn','problem'], unpaired:['','not paired']};
 const emptyRow = t => `<div class="empty">${esc(t)}</div>`;
@@ -1848,6 +1900,56 @@ const modelRow = (m, sub) => `<div class="row ${m.loaded ? 'lit' : ''}">
   <div class="sdot ${m.loaded ? 'on' : ''}"></div>
   <div class="rmeta"><div class="rname">${esc(m.id)}</div><div class="rsub">${esc(sub)}</div></div></div>`;
 const ctxText = m => m.ctx ? Math.round(m.ctx / 1024) + 'K ctx' : 'context not reported';
+
+function paintUsage(r) {
+  const ok = r.state === 'ok';
+  $('uCard').style.display = ok ? '' : 'none';
+  // only a new pairing starts the sums again, not a spell out of reach
+  if (ok) usage = Usage.track(usage, r.origin, r.usage);
+  else if (!r.origin) usage = null;
+  if (!ok) return;
+  const now = usage.now;
+  $('uNone').style.display = now ? 'none' : '';
+  $('uBody').style.display = now ? '' : 'none';
+  if (!now) return;
+  $('uRead').textContent = 'Reading ' + Usage.speed(now.reading) + ' on average';
+  $('uUp').textContent = Usage.ago(now.uptime);
+  [['uIn', 'prompt'], ['uCache', 'cached'], ['uOut', 'completion'], ['uReq', 'requests']].forEach(([id, k]) => {
+    $(id).textContent = Usage.compact(usage.opened[k]);
+    $(id + 'All').textContent = Usage.compact(now[k]);
+  });
+  $('uBusy').textContent = Usage.busy(now.active, now.waiting);
+}
+
+const SHOWS = {writing:'Writing', reading:'Reading the prompt', idle:'Idle', average:'Average', test:'Last test'};
+const speedText = v => String(Math.round(v * 10) / 10);
+// the dial runs 240 degrees, from 120 left of straight up
+const turn = f => `rotate(${-120 + 240 * f}deg)`;
+for (let i = 0; i <= 4; i++) {
+  const a = (150 + 60 * i) * Math.PI / 180;
+  $('g' + i).setAttribute('x', (120 + 78 * Math.cos(a)).toFixed(1));
+  $('g' + i).setAttribute('y', (115 + 78 * Math.sin(a)).toFixed(1));
+}
+window.onGauge = g => {
+  for (let i = 0; i <= 4; i++) $('g' + i).textContent = speedText(g.full * i / 4);
+  $('gFill').setAttribute('stroke-dasharray', `${(100 * g.fraction).toFixed(2)} 200`);
+  $('gFill').style.opacity = g.fraction > 0 ? 1 : 0;     // no dot from the round cap
+  $('gNeedle').style.transform = turn(g.fraction);
+  $('gValue').textContent = g.value === null ? '—' : speedText(g.value);
+  $('gShows').textContent = SHOWS[g.shows] || '';
+  $('gSvg').setAttribute('aria-label', g.value === null ? 'writing speed unknown'
+    : `${speedText(g.value)} tokens per second, ${SHOWS[g.shows] || ''}`);
+  $('gTick').style.display = g.average === null ? 'none' : '';
+  if (g.average !== null) {
+    $('gTick').style.transformOrigin = '120px 112px';
+    $('gTick').style.transform = turn(Math.min(1, g.average / g.full));
+  }
+  $('gMax').textContent = 'Max ' + (g.max === null ? '—' : speedText(g.max));
+  $('gAvg').textContent = 'Average ' + (g.average === null ? '—' : speedText(g.average));
+  $('gReset').style.display = g.max === null ? 'none' : '';
+  $('gNote').style.display = g.unavailable ? '' : 'none';
+};
+$('gReset').onclick = () => send('resetMax');
 
 window.onRemote = r => {
   const wasOk = !!remoteInfo && remoteInfo.state === 'ok';
@@ -1861,9 +1963,9 @@ window.onRemote = r => {
   $('rChip').className = 'chip ' + chip[0];
   $('rChip').textContent = chip[1];
   $('rHost').textContent = r.host || 'No host paired';
+  paintUsage(r);
   $('rDetail').textContent = ok
-    ? [r.version ? 'oMLX ' + r.version : '', r.active ? r.active + ' active' : '', r.waiting ? r.waiting + ' queued' : '']
-        .filter(Boolean).join(' · ')
+    ? (r.version ? 'oMLX ' + r.version : '')
     : (r.detail || (st === 'unpaired' ? 'Pair with a Mac that is sharing its models.' : ''));
   $('rDetail').classList.toggle('bad', st === 'unreachable' || st === 'rejected');
   if (wasOk && !ok) { $('nPairMsg').textContent = ''; $('nResult').textContent = ''; }
@@ -1946,7 +2048,7 @@ window.onPaired = r => {
 $('nTest').onclick = () => { $('nResult').textContent = 'testing…'; send('remoteTest', $('nModel').value); };
 window.onRemoteTest = r => {
   $('nResult').innerHTML = r.ok
-    ? `<span class="ok">✓ ${esc(r.model)} answered</span>`
+    ? `<span class="ok">✓ ${esc(r.model)} answered${r.tps > 0 ? ', ' + Math.round(r.tps) + ' tok/s' : ''}</span>`
     : `<span class="bad">✗ ${r.status ? 'HTTP ' + esc(r.status) + ' ' : ''}${esc(r.detail || '')}</span>`;
 };
 $('nApply').onclick = () => {

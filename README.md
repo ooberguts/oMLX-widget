@@ -102,6 +102,9 @@ To remove it, press **Forget host**, then delete the program and
   show the same number: a different number means something else on the network
   is in the way. The host listens on port 47113 only while sharing is on and the
   widget is running.
+- **Live speed** for a paired computer's speedometer is served on the same port.
+  It reveals only whether the host is reading or writing and how fast, only to a
+  computer that proves it holds the client key. The key is not sent.
 - The pairing code carries a **client key**: it can use models but cannot open
   the admin API or change anything on the host. Treat it like a password.
   **Reset client key** disconnects every paired Mac.

@@ -417,13 +417,14 @@ private let pairSession: URLSession = {
     return URLSession(configuration: c)
 }()
 
-func pairHTTP(host: String, port: Int) -> PairTransport {
+func pairHTTP(host: String, port: Int, timeout: TimeInterval = 8) -> PairTransport {
     return { path, body, done in
         guard let url = URL(string: "http://\(host):\(port)\(path)") else {
             return DispatchQueue.main.async { done(0, [:]) }
         }
         var r = URLRequest(url: url)
         r.httpMethod = "POST"
+        r.timeoutInterval = timeout
         r.setValue("application/json", forHTTPHeaderField: "Content-Type")
         r.httpBody = try? JSONSerialization.data(withJSONObject: body)
         pairSession.dataTask(with: r) { d, resp, _ in

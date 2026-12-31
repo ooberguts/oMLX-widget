@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Network front end for click-to-connect pairing. Standard library only.
+"""Network front end for click-to-connect pairing and live speed. Standard library only.
 
 The widget is ad-hoc signed, so the macOS firewall would stop it listening; the
 engine's own Python is signed by its developer and may. This script only moves
@@ -21,7 +21,7 @@ import sys
 import threading
 
 PORT = 47113
-PATHS = {"/pair/" + p for p in ("hello", "start", "reveal", "poll", "cancel")}
+PATHS = {"/pair/" + p for p in ("hello", "start", "reveal", "poll", "cancel")} | {"/live"}
 MAX_BODY = 4096
 MAX_CONNECTIONS = 8
 TIMEOUT = 5          # each socket read or write, and the widget's answer

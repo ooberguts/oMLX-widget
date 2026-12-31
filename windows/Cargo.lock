@@ -2332,6 +2332,7 @@ dependencies = [
  "egui",
  "getrandom",
  "hkdf",
+ "hmac",
  "if-addrs",
  "mdns-sd",
  "serde_json",

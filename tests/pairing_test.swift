@@ -1,7 +1,7 @@
 import CryptoKit
 import Foundation
 
-// Compiled with Sources/pairing.swift by pairing.test.sh: <repo> <python> <port>
+// Compiled with Sources/pairing.swift and live.swift by pairing.test.sh: <repo> <python> <port>
 
 let repo = CommandLine.arguments[1], python = CommandLine.arguments[2]
 let port = Int(CommandLine.arguments[3])!
@@ -255,6 +255,115 @@ none.onState = { why = $0 }
 none.start()
 check("relay: says when there is no Python", why != nil)
 none.stop()
+
+// ── live speed: the host ──
+let lv = try! JSONSerialization.jsonObject(
+    with: Data(contentsOf: URL(fileURLWithPath: "\(repo)/tests/live-vector.json"))) as! [String: String]
+let liveNonce = Data(base64Encoded: lv["nonce"]!)!
+check("live vector: proof", liveProof(key: lv["key"]!, nonce: liveNonce).base64EncodedString() == lv["proof"]!)
+let proven: [String: Any] = ["v": 1, "nonce": lv["nonce"]!, "proof": lv["proof"]!]
+
+func activity(_ generating: [[String: Any]], prefilling: [[String: Any]] = []) -> [String: Any] {
+    ["active_models": ["models": [["id": "m", "generating": generating, "prefilling": prefilling]]]]
+}
+func row(_ tps: Double, _ seconds: Double = 5, _ tokens: Int = 200) -> [String: Any] {
+    ["tokens_per_second": tps, "elapsed_seconds": seconds, "generated_tokens": tokens]
+}
+check("live: sums the replies being written",
+      liveReading(activity([row(50), row(40)])) == LiveReading(state: .writing, tps: 90, steady: true))
+check("live: one young reply makes it unsteady",
+      !liveReading(activity([row(50), row(900, 1.9)])).steady && !liveReading(activity([row(900, 5, 63)])).steady)
+check("live: reading, then idle",
+      liveReading(activity([], prefilling: [["processed": 1]])).state == .reading
+      && liveReading(activity([])) == LiveReading() && liveReading([:]) == LiveReading())
+
+var liveClock = 100.0
+let liveHost = LiveHost(now: { liveClock })
+check("live: nothing shared, no answer", liveHost.handle(proven).status == 403)
+liveHost.key = lv["key"]!
+func answered(_ r: PairHost.Reply) -> LiveReading? { r.status == 200 ? parseLive(r.body) : nil }
+check("live: idle before the first sample", answered(liveHost.handle(proven)) == LiveReading())
+liveHost.record(activity([row(97)]))
+liveClock += 6
+check("live: the latest sample", answered(liveHost.handle(proven))?.tps == 97)
+liveClock += 0.1
+check("live: a stale sample reads as idle", answered(liveHost.handle(proven)) == LiveReading())
+for (what, body) in [("no proof", ["v": 1, "nonce": lv["nonce"]!]),
+                     ("a wrong proof", ["v": 1, "nonce": lv["nonce"]!,
+                                        "proof": liveProof(key: "other", nonce: liveNonce).base64EncodedString()]),
+                     ("a short nonce", ["v": 1, "nonce": "AA==", "proof": lv["proof"]!])] as [(String, [String: Any])] {
+    let r = liveHost.handle(body)
+    check("live: \(what) is refused", r.status == 403 && r.body["error"] as? String == "not paired")
+}
+check("live: a request never carries the key",
+      !String(describing: liveRequest(key: "sk-secret")).contains("sk-secret")
+      && answered(liveHost.handle(liveRequest(key: lv["key"]!))) != nil)
+check("live: odd replies are refused",
+      parseLive([:]) == nil && parseLive(["v": 1, "state": "writing", "tps": -1.0, "steady": true]) == nil
+      && parseLive(["v": 1, "state": "writing", "tps": 1e9, "steady": true]) == nil
+      && parseLive(["v": 1, "state": "fast", "tps": 1.0, "steady": true]) == nil)
+
+// ── live speed: the gauge ──
+func writing(_ tps: Double, steady: Bool = true) -> LiveReading {
+    LiveReading(state: .writing, tps: tps, steady: steady)
+}
+var g = Gauge()
+check("gauge: scale is 50 until something is known", g.view(average: nil, at: 0).full == 50)
+check("gauge: then the average", g.view(average: 89.6, at: 0).full == 89.6)
+g.sample(writing(962, steady: false), at: 0)
+check("gauge: an unsteady sample moves the needle, not the maximum",
+      g.max == nil && g.view(average: 89.6, at: 0).fraction == 1)
+g.sample(writing(112), at: 1)
+g.sample(writing(56), at: 2)
+var seen = g.view(average: 89.6, at: 2)
+check("gauge: the maximum is the far end", g.max == 112 && seen.full == 112 && seen.fraction == 0.5)
+check("gauge: saved once it has held 5 s",
+      !g.dueSave(at: 5.9) && g.dueSave(at: 6) && !g.dueSave(at: 60))
+g.sample(writing(120), at: 61)
+check("gauge: saved on closing", g.dueSave(at: 61, closing: true))
+g.sample(LiveReading(state: .reading), at: 62)
+check("gauge: reading rests the needle",
+      g.view(average: 89.6, at: 62) == Gauge.View(shows: "reading", value: 0, full: 120, fraction: 0))
+g.reset(at: 63)
+check("gauge: reset forgets the maximum, at once", g.max == nil && g.dueSave(at: 63))
+check("gauge: bad saved values are ignored",
+      [Double.nan, .infinity, -1, 0, 10001].allSatisfy { Gauge(max: $0).max == nil }
+      && Gauge(max: 112).max == 112)
+
+g = Gauge(max: 112)
+g.sample(nil, at: 0)
+g.sample(nil, at: 1)
+g.testSpeed(70, at: 1)
+check("gauge: two failures change nothing", !g.unavailable && g.interval == 1
+      && g.view(average: 89.6, at: 1).shows == "")
+g.sample(nil, at: 2)
+check("gauge: then the average, asked less often", g.interval == 15
+      && g.view(average: 89.6, at: 2) == Gauge.View(shows: "average", value: 89.6, full: 112, fraction: 89.6 / 112))
+g.testSpeed(56, at: 3)
+check("gauge: a test reply stands in for a while, without raising the maximum",
+      g.view(average: 89.6, at: 4).value == 56 && g.view(average: 89.6, at: 14).shows == "average" && g.max == 112)
+g.sample(writing(10), at: 20)
+check("gauge: live again", !g.unavailable && g.view(average: 89.6, at: 20).shows == "writing")
+
+// ── /live through the real relay ──
+let liveRelay = PairRelay(python: { python }, script: "\(repo)/Resources/pair_relay.py", port: port + 1) {
+    path, body, _ in path == "/live" ? liveHost.handle(body) : (404, [:])
+}
+var liveReady = false
+liveRelay.onState = { if $0 == nil { liveReady = true } }
+liveRelay.start()
+wait { liveReady }
+liveHost.record(activity([row(97)]))
+func ask(_ body: [String: Any]) -> (code: Int, body: [String: Any]) {
+    var got: (Int, [String: Any])?
+    pairHTTP(host: "127.0.0.1", port: port + 1, timeout: 3)("/live", body) { got = ($0, $1) }
+    wait { got != nil }
+    return got ?? (0, [:])
+}
+let through = ask(liveRequest(key: lv["key"]!))
+check("relay: live speed over loopback", through.code == 200 && parseLive(through.body) == writing(97))
+check("relay: live speed wants the proof", ask(liveRequest(key: "wrong")).code == 403)
+liveRelay.stop()
 
 print("pairing: \(passed) passed, \(failed) failed")
 exit(failed == 0 ? 0 : 1)
